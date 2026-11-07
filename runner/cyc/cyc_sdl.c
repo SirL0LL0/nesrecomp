@@ -7,7 +7,7 @@
  *   player 1 keyboard: Z = A, X = B, Backslash = Select, Return = Start, arrows
  *   controllers: A = A, X = B, Back = Select, Start, D-pad (and the left stick)
  *   Disk: D / LB   Menu: Escape / RB   Fast-forward: Tab / RT (held)
- *   Screenshot: F12 (the picture only, cyc_shot_NNNN.png)   Fullscreen: F11
+ *   Screenshot: F12 (the picture only, screenshots/<image>_<time>.png)   Fullscreen: F11
  *
  * Disk (FDS only, cyc_disk_action.h): the first press shows a toast with the
  * drive's state; each press while it is up swaps to the next side; after it
@@ -88,6 +88,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifdef _WIN32
 #include <direct.h>
 #define make_dir(p) _mkdir(p)
@@ -1610,11 +1611,30 @@ int cyc_sdl_main(const char *title_in, int scale)
         }
 #endif
         if (edge[CYC_SC_SCREENSHOT]) {
-            char name[64];
+            /* screenshots/<image>_<date>_<time>.png beside the executable: one
+             * per press, never overwriting an earlier session's */
+            char dir[1100], name[1400], stem[512], when[32];
             int pw, ph;
             const uint32_t *pic = picture(&pw, &ph);
-            snprintf(name, sizeof(name), "cyc_shot_%04d.png", shot++);
-            if (cyc_write_png(name, pic, pw, ph)) printf("saved %s\n", name);
+            const char *base = s_image, *s1 = strrchr(s_image, '/'), *s2 = strrchr(s_image, '\\');
+            if (s1 && s1 + 1 > base) base = s1 + 1;
+            if (s2 && s2 + 1 > base) base = s2 + 1;
+            snprintf(stem, sizeof(stem), "%s", *base ? base : "game");
+            char *dot = strrchr(stem, '.');
+            if (dot && dot != stem) *dot = 0;
+            char *base_path = SDL_GetBasePath();
+            if (base_path) { snprintf(dir, sizeof(dir), "%sscreenshots", base_path); SDL_free(base_path); }
+            else exe_path(dir, sizeof(dir), "screenshots");
+            make_dir(dir);
+            time_t t = time(NULL);
+            strftime(when, sizeof(when), "%Y%m%d_%H%M%S", localtime(&t));
+            snprintf(name, sizeof(name), "%s/%s_%s_%02d.png", dir, stem, when, shot++ % 100);
+            if (cyc_write_png(name, pic, pw, ph)) {
+                printf("saved %s\n", name);
+                note("Screenshot", strrchr(name, '/') + 1);
+            } else {
+                note("Screenshot", "cannot write the file");
+            }
         }
         open = menu_open();
         if (open && dev) SDL_ClearQueuedAudio(dev);
