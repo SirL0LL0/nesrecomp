@@ -1164,7 +1164,7 @@ the keyboard and every controller. Defaults (the nesrecomp NES layout):
 | Disk (FDS only) | D | LB |
 | Menu | Escape | RB |
 | Fast-forward (held) | Tab | RT |
-| Screenshot (the picture, `cyc_shot_NNNN.png`) | F12 | - |
+| Screenshot (the picture, `screenshots/<image>_<date>_<time>_NN.png` beside the executable) | F12 | - |
 | Save state / load state (`saves/<image>.state`) | F8 / F9 | - |
 | Fullscreen | F11 | - |
 
