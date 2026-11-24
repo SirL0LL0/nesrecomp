@@ -45,6 +45,7 @@ static char s_shortcut_label[CYC_SC_COUNT][96];
 static char s_axis_key[MAX_AXES][24];
 static char s_shortcut_key[CYC_SC_COUNT][24];
 static uint64_t s_quit_armed;
+static const char *const s_synthesis_choices[] = { "Legacy (default)", "Band-limited" };
 #ifdef NESRECOMP_CYCLE_HDPACK
 static const int s_hd_resolution_values[] = {0, 1, 2, 4, 8, 16, 32, 64};
 static const char *const s_hd_resolution_choices[] = {
@@ -310,11 +311,13 @@ static int get_value(void *ctx, const RecompRuntimeUiItem *it, int *out)
     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_WINDOW_SCALE)) *out = s->window_scale;
     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_INTEGER_SCALE)) *out = s->integer_scale;
     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_LINEAR_FILTER)) *out = s->linear_filter;
+    else if (is_key(it, "cyc.vsync")) *out = s->vsync;
 #ifdef NESRECOMP_CYCLE_HDPACK
     else if (is_key(it, "cyc.hd.resolution")) *out = s->hd_resolution;
 #endif
     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_AUDIO)) *out = s->audio_enabled;
     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_VOLUME)) *out = s->volume;
+    else if (is_key(it, "audio.synthesis")) *out = s->audio_synthesis;
     else if (is_key(it, "cyc.zapper.mouse")) *out = s->zapper_mouse;
     else if (is_key(it, "cyc.zapper.crosshair")) *out = s->zapper_crosshair;
     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_VIEW_MODE)) *out = x && x->get_view_mode ? x->get_view_mode(x->ctx) : s->view_mode;
@@ -330,10 +333,25 @@ static int get_value(void *ctx, const RecompRuntimeUiItem *it, int *out)
     return 1;
 }
 
+#ifdef NESRECOMP_NET
+static bool netplay_value_allowed(const RecompRuntimeUiItem *it, int value)
+{
+    const CycHostExtras *x = s_host.extras;
+    if (!x || !x->menu_netplay_value_allowed ||
+        !(game_row(it) || is_key(it, RECOMP_RUNTIME_UI_KEY_VIEW_MODE)) ||
+        (it->type != RECOMP_RUNTIME_UI_BOOL && it->type != RECOMP_RUNTIME_UI_INT &&
+         it->type != RECOMP_RUNTIME_UI_CHOICE)) return false;
+    return x->menu_netplay_value_allowed(x->ctx, it, value);
+}
+#endif
+
 static int set_value(void *ctx, const RecompRuntimeUiItem *it, int v)
 {
 #ifdef NESRECOMP_NET
-    if(nes_netplay_active()&&(mod_row(it)||game_row(it)||axis_of(it)>=0||is_key(it,"cyc.disk.side")||is_key(it,RECOMP_RUNTIME_UI_KEY_VIEW_MODE)))return 0;
+    if (nes_netplay_active()) {
+        if (mod_row(it) || axis_of(it) >= 0 || is_key(it, "cyc.disk.side")) return 0;
+        if ((game_row(it) || is_key(it, RECOMP_RUNTIME_UI_KEY_VIEW_MODE)) && !netplay_value_allowed(it, v)) return 0;
+    }
 #endif
     (void)ctx;
     CycSettings *s = s_host.settings;
@@ -342,6 +360,7 @@ static int set_value(void *ctx, const RecompRuntimeUiItem *it, int v)
     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_WINDOW_SCALE)) s->window_scale = v < 1 ? 1 : v > 8 ? 8 : v;
     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_INTEGER_SCALE)) s->integer_scale = v != 0;
     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_LINEAR_FILTER)) s->linear_filter = v != 0;
+    else if (is_key(it, "cyc.vsync")) s->vsync = v != 0;   /* the window loop applies it each frame */
 #ifdef NESRECOMP_CYCLE_HDPACK
     else if (is_key(it, "cyc.hd.resolution")) {
         size_t i;
@@ -353,6 +372,10 @@ static int set_value(void *ctx, const RecompRuntimeUiItem *it, int v)
 #endif
     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_AUDIO)) s->audio_enabled = v != 0;
     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_VOLUME)) s->volume = v < 0 ? 0 : v > 100 ? 100 : v;
+    else if (is_key(it, "audio.synthesis")) {
+        if (v < 0 || v > 1) return 0;
+        s->audio_synthesis = v;
+    }
     else if (is_key(it, "cyc.zapper.mouse")) s->zapper_mouse = v != 0;
     else if (is_key(it, "cyc.zapper.crosshair")) s->zapper_crosshair = v != 0;
     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_VIEW_MODE)) {
@@ -430,8 +453,14 @@ static int run_action(void *ctx, const RecompRuntimeUiItem *it)
             "Press again to quit");
         return 0;
     }
-    if (game_row(it) && x && x->menu_callbacks && x->menu_callbacks->run_action)
-        return x->menu_callbacks->run_action(x->menu_callbacks->context, it);
+    if (game_row(it) && x && x->menu_callbacks && x->menu_callbacks->run_action) {
+        int ret = x->menu_callbacks->run_action(x->menu_callbacks->context, it);
+        /* If the game's action opened an overlay (e.g. a replay browser), close
+         * the runtime menu so the overlay has the foreground. Mirrors the
+         * cyc.states / cyc.rewind pattern in this same function. */
+        if (ret && x->ui_is_open && x->ui_is_open(x->ctx)) recomp_runtime_ui_close(s_ui);
+        return ret;
+    }
     return 0;
 }
 
@@ -441,7 +470,14 @@ static int is_enabled(void *ctx, const RecompRuntimeUiItem *it)
         (!s_host.state_serialize || !s_host.state_restore ||
          (s_host.states_available && !s_host.states_available()))) return 0;
 #ifdef NESRECOMP_NET
-    if(nes_netplay_active()&&(mod_row(it)||game_row(it)||axis_of(it)>=0||is_key(it,"cyc.disk.side")||is_key(it,RECOMP_RUNTIME_UI_KEY_VIEW_MODE)||is_key(it,RECOMP_RUNTIME_UI_KEY_LOAD_STATE)||is_key(it,RECOMP_RUNTIME_UI_KEY_SAVE_STATE)))return 0;
+    if (nes_netplay_active()) {
+        if (mod_row(it) || axis_of(it) >= 0 || is_key(it, "cyc.disk.side") ||
+            is_key(it, RECOMP_RUNTIME_UI_KEY_LOAD_STATE) || is_key(it, RECOMP_RUNTIME_UI_KEY_SAVE_STATE)) return 0;
+        if (game_row(it) || is_key(it, RECOMP_RUNTIME_UI_KEY_VIEW_MODE)) {
+            int value;
+            if (!get_value(ctx, it, &value) || !netplay_value_allowed(it, value)) return 0;
+        }
+    }
 #endif
     (void)ctx;
     const CycHostExtras *x = s_host.extras;
@@ -479,6 +515,13 @@ RecompRuntimeUi *cyc_ui_menu_create(const CycUiHost *host)
     s_host = *host;
     s_item_count = 0;
     const CycHostExtras *x = host->extras;
+    add("audio.synthesis", "Audio", "Audio synthesis",
+        "Applies immediately. Legacy keeps the current sound.",
+        RECOMP_RUNTIME_UI_CHOICE, 0, 1, 1, s_synthesis_choices, 2, NULL);
+    add("cyc.vsync", "Graphics", "VSync",
+        "Wait for the display before each picture: no tearing. Not needed with FreeSync / G-Sync below the "
+        "monitor's top rate. Never slows the game (fast-forward skips it).",
+        RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL);
 #ifdef NESRECOMP_CYCLE_HDPACK
     add("cyc.hd.resolution", "Graphics", "HD resolution",
         "Choose the rendering resolution for HD packs. Pack resolution uses the original pack size.",
@@ -574,7 +617,11 @@ void cyc_ui_menu_refresh(void)
     if (s_ui) refresh();
 }
 
-bool cyc_ui_menu_open(void) { return (s_ui && recomp_runtime_ui_is_open(s_ui)) || cyc_state_ui_is_open(); }
+bool cyc_ui_menu_open(void) {
+    const CycHostExtras *x = s_host.extras;
+    return (s_ui && recomp_runtime_ui_is_open(s_ui)) || cyc_state_ui_is_open() ||
+           (x && x->ui_is_open && x->ui_is_open(x->ctx));
+}
 
 void cyc_ui_toggle_menu(void)
 {
@@ -594,6 +641,8 @@ bool cyc_ui_open_states(bool rewind)
 
 void cyc_ui_nav(int input, bool repeat)
 {
+    const CycHostExtras *x = s_host.extras;
+    if (x && x->ui_is_open && x->ui_is_open(x->ctx)) return;
     if (cyc_state_ui_is_open()) return;
     if (s_ui) recomp_runtime_ui_handle_input(s_ui, (RecompRuntimeUiInput)input, 1, repeat ? 1 : 0);
 }

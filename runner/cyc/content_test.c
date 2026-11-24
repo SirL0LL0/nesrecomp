@@ -71,11 +71,32 @@ static void rom_read_overrides(void) {
     CHECK(cyc_mod_rom_read_override_count() == 0);
     CHECK(cpu_read(0x8000, 0) == 0 && cpu_read_rom(0x8000, 0, 0) == 0);
 }
+static void prg_override_removal(void) {
+    boot(false);
+    cyc_mod_clear_rom_read_overrides();
+    CHECK(cyc_mod_set_prg_read_override(0x0010, 0x00, 0x42) && cyc_mod_set_prg_read_override(0x0011, 0x00, 0x43));
+    CHECK(cyc_mod_rom_read_override_count() == 2 && cyc_mod_rom_read_overrides);
+    CHECK(cpu_read_rom(0x8010, 0, 0) == 0x42 && cpu_read_rom(0x8011, 0, 0) == 0x43);
+    CHECK(cyc_mod_remove_prg_read_override(0x0010));
+    CHECK(!cyc_mod_remove_prg_read_override(0x0010));      /* already gone */
+    CHECK(cyc_mod_rom_read_override_count() == 1);
+    CHECK(cpu_read_rom(0x8010, 0, 0) == 0 && cpu_read_rom(0x8011, 0, 0) == 0x43);
+    CHECK(cyc_mod_remove_prg_read_override(0x0011));
+    CHECK(cyc_mod_rom_read_override_count() == 0 && cyc_mod_rom_read_overrides == NULL);
+    CHECK(cpu_read_rom(0x8011, 0, 0) == 0);
+    /* a Game Genie style entry is not an offset override */
+    CHECK(cyc_mod_set_rom_read_override(0x8010, 0x77));
+    CHECK(!cyc_mod_remove_prg_read_override(0x0010));
+    cyc_mod_clear_rom_read_overrides();
+}
 int main(void) {
     traced_power_on();
     rom_read_overrides();
+    prg_override_removal();
     boot(false);
     CHECK(!hw_prg_modified);
+    const uint32_t original_prg_hash=cyc_prg_hash();
+    CHECK(cyc_prg_hash()==original_prg_hash);
     size_t n = 99;
     CHECK(cyc_mod_isolate_begin());
     CHECK(!cyc_mod_prg_data_rw(&n) && n == 0 && !hw_prg_modified);
@@ -84,6 +105,8 @@ int main(void) {
     uint8_t *prg = cyc_mod_prg_data_rw(&n);
     CHECK(prg && n == 16384 && hw_prg_modified);
     if (prg) prg[0] = 0xEA;
+    CHECK(cyc_prg_hash()!=original_prg_hash);
+    if(prg){uint32_t first_edit=cyc_prg_hash();prg[1]=0x42;CHECK(cyc_prg_hash()!=first_edit);}
     uint8_t value = 0;
     CHECK(cyc_mod_peek_ok(0x8000, &value) && value == 0xEA);
     CHECK(cyc_mod_chr_poke(0x0412, 0xA5));
@@ -104,6 +127,7 @@ int main(void) {
     CHECK(calls == 2);
     cyc_mod_set_ppu_write_hook(NULL);
     boot(true);
+    CHECK(cyc_prg_hash()==original_prg_hash); /* fresh allocation cannot reuse a stale hash */
     CHECK(!hw_prg_modified && !cyc_mod_chr_poke(0x0412, 0xA5));
     /* Geometry includes ROM bytes, never a mixed board's CHR RAM chip. */
     size_t image_size=16+131072+65536;

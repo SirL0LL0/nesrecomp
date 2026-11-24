@@ -121,6 +121,9 @@
  *   Save states (cyc_state.h): the whole machine, the host's frame counter and
  *   drive, and the mods' records, at a frame's end:
  *     --save-state F:FILE  write one after frame F (repeatable)
+ *     --replay-exact       a diagnostic replay (tools/cyc/replay_diagnostic.py,
+ *                          cyc_replay.h): the Disk action's own timer is off, so
+ *                          the drive changes only as the --input file says
  *     --load-state FILE    start from one: the run continues at the frame it
  *                          was saved after (inputs and disk events before it
  *                          are skipped), and its --hash-out lines continue the
@@ -168,6 +171,7 @@
 #include "cyc_disk_action.h"
 #include "cyc_fds_bios.h"
 #include "cyc_overlay.h"
+#include "cyc_cheat.h"
 
 #ifndef CYC_ORACLE
 #include "cyc_diagnostics.h"
@@ -183,6 +187,9 @@
 #endif
 #include "cyc_state.h"
 #include "cyc_video.h"
+#if defined(CYC_LAUNCHER_SHORTCUTS)
+#include "launcher_icons.h"   /* --desktop-shortcut / --steam-shortcut */
+#endif
 #ifdef NESRECOMP_NET
 #include "cyc_net.h"
 #include <SDL.h>
@@ -388,12 +395,22 @@ static void write_miss_log(const char *path) {
 typedef struct {
     long    frame;
     uint8_t port, buttons;
+    uint8_t logical;      /* 1: sets the logical seat `port` (L<n>:), 2: returns it to following the pad */
+    uint32_t game_buttons; /* logical == 3: optional host actions X<n>:L+R */
 } InputStep;
 
 static InputStep *input_steps;
 static int        input_count, input_next;
 static bool       window_scripted_input;
 static uint8_t    input_held[4];
+/* A logical seat (what mods see, cyc_session.h) normally equals the pad; a
+ * diagnostic replay (cyc_replay.h) records the rare frames where the window's
+ * menu-release gate made them differ, as `L<n>:` lines. */
+static uint8_t    input_logical[4];
+static bool       input_logical_set[4];
+static uint32_t   input_game[4];
+static bool       input_game_set[4];
+static bool       replay_exact;   /* --replay-exact: the drive changes only as the input file says */
 
 #ifndef CYC_ORACLE
 typedef struct { long frame; int x, y, trigger; } ZapperStep;
@@ -525,6 +542,21 @@ static uint8_t parse_buttons(const char *s) {
     return b;
 }
 
+static uint32_t parse_game_buttons(const char *s) {
+    uint32_t bits = 0;
+    while (*s) {
+        while (*s == '+' || *s == ' ' || *s == '\t') s++;
+        size_t n = 0;
+        while (s[n] && s[n] != '+' && s[n] != ' ' && s[n] != '\t' && s[n] != '\n' && s[n] != '\r') n++;
+        if (!n) break;
+        if (name_is(s, n, "L")) bits |= 1u;
+        if (name_is(s, n, "R")) bits |= 2u;
+        s += n;
+    }
+    return bits;
+}
+
+static int cheat_count;
 static bool load_input(const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) {
@@ -543,6 +575,23 @@ static bool load_input(const char *path) {
         if (end == p) continue;
         p = end;
         while (*p == ' ' || *p == '\t') p++;
+        if (cyc_cheat_is_command(p)) {
+#ifdef CYC_ORACLE
+            fprintf(stderr, "%s: cheat commands are not available in the oracle: %s", path, p);
+            fclose(f);
+            return false;
+#else
+            CycCheat cheat;
+            char err[96] = "out of memory";
+            if (!cyc_cheat_parse(p, &cheat, err, sizeof err) || !cyc_cheat_schedule(frame, &cheat)) {
+                fprintf(stderr, "%s: %s: %s", path, err, p);
+                fclose(f);
+                return false;
+            }
+            cheat_count++;
+            continue;
+#endif
+        }
         if (!strncmp(p, "DISK_", 5)) {
             char action[32] = "", arg[32] = "";
             if (sscanf(p, "%31s %31s", action, arg) < 1 || !add_disk_event(frame, action, arg)) {
@@ -552,30 +601,51 @@ static bool load_input(const char *path) {
             }
             continue;
         }
-        uint8_t port = 0;
-        if (p[0] >= '1' && p[0] <= '4' && p[1] == ':') port = (uint8_t)(p[0]-'1'), p += 2;
+        uint8_t port = 0, logical = 0;
+        if ((p[0] == 'X' || p[0] == 'x') && p[1] >= '1' && p[1] <= '4' && p[2] == ':')
+            port = (uint8_t)(p[1]-'1'), p += 3, logical = 3;
+        else if (p[0] >= '1' && p[0] <= '4' && p[1] == ':') port = (uint8_t)(p[0]-'1'), p += 2;
+        else if ((p[0] == 'L' || p[0] == 'l') && p[1] >= '1' && p[1] <= '4' && p[2] == ':') {
+            port = (uint8_t)(p[1]-'1'), p += 3;
+            logical = *p == '=' ? 2 : 1;
+        }
         if (input_count == cap) {
             cap *= 2;
             input_steps = (InputStep *)realloc(input_steps, sizeof(InputStep) * cap);
         }
         input_steps[input_count].frame = frame;
         input_steps[input_count].port = port;
-        input_steps[input_count].buttons = (*p == '-') ? 0 : parse_buttons(p);
+        input_steps[input_count].buttons = (*p == '-' || logical == 2) ? 0 : parse_buttons(p);
+        input_steps[input_count].logical = logical;
+        input_steps[input_count].game_buttons = logical == 3 ? parse_game_buttons(p) : 0;
         input_count++;
     }
     fclose(f);
-    printf("input: %d steps, %d disk events from %s\n", input_count, disk_event_count, path);
+    printf("input: %d steps, %d disk events, %d cheat commands from %s\n", input_count, disk_event_count, cheat_count,
+           path);
     return true;
 }
 
 static void input_tick(long frame) {
     while (input_next < input_count && input_steps[input_next].frame <= frame) {
-        input_held[input_steps[input_next].port] = input_steps[input_next].buttons;
+        const InputStep *st = &input_steps[input_next];
+        if (st->logical == 3) {
+            input_game[st->port] = st->game_buttons;
+            input_game_set[st->port] = true;
+        } else if (st->logical) {
+            input_logical_set[st->port] = st->logical == 1;
+            input_logical[st->port] = st->buttons;
+        } else {
+            input_held[st->port] = st->buttons;
+        }
         input_next++;
     }
     uint8_t buttons[2] = {input_held[0], input_held[1]};
 #ifndef CYC_ORACLE
-    cyc_session_logical_input(input_held,4);
+    uint8_t logical[4];
+    for (int i = 0; i < 4; ++i) logical[i] = input_logical_set[i] ? input_logical[i] : input_held[i];
+    cyc_session_logical_input(logical,4);
+    cyc_session_game_input(input_game,4);
     cyc_session_input(buttons);
 #endif
     cyc_set_controller(0, buttons[0]);
@@ -617,12 +687,18 @@ bool cyc_host_window_replay(long frame, uint8_t *buttons, size_t count)
 {
     if (!window_scripted_input) return false;
     while (input_next < input_count && input_steps[input_next].frame <= frame) {
-        input_held[input_steps[input_next].port] = input_steps[input_next].buttons;
+        if (input_steps[input_next].logical == 3) {
+            input_game[input_steps[input_next].port] = input_steps[input_next].game_buttons;
+            input_game_set[input_steps[input_next].port] = true;
+        } else if (!input_steps[input_next].logical) input_held[input_steps[input_next].port] = input_steps[input_next].buttons;
         ++input_next;
     }
     memcpy(buttons, input_held, count < 4 ? count : 4);
     if (disk_event_count) disk_tick(frame);
     return true;
+}
+void cyc_host_window_game_input(uint32_t *buttons, size_t count) {
+    for (size_t p = 0; p < count && p < 4; p++) if (input_game_set[p]) buttons[p] = input_game[p];
 }
 /* ---- the FDS HLE tier: requests, capability facts, the plan ---- */
 static NesFdsHleRequest hle_req;
@@ -670,7 +746,10 @@ static void hle_describe(void) {
              !p->auto_swap && !p->fast_load ? " OFF" : "", p->auto_swap_denied ? " (NO SWAP)" : "");
 }
 
+uint32_t cyc_host_settings_revision;   /* bumped when the FDS HLE plan changes (cyc_replay.h) */
+
 static void hle_apply(bool banner) {
+    ++cyc_host_settings_revision;
     hle_plan = nes_fds_hle_plan(hle_req);
     hle_core.auto_swap = hle_plan.auto_swap;
     hle_core.fast_load = hle_plan.fast_load;
@@ -1058,6 +1137,21 @@ static bool s_saves_enabled = true;
 bool cyc_host_saves_enabled(void) { return s_saves_enabled; }
 #endif
 
+/* Multi-image builds. A game whose executable regions are shared between
+ * cartridge images can ship one executable for all of them by defining this
+ * hook strongly; the weak default accepts only the image that was compiled.
+ * `prg_hash` is the loaded payload's FNV-1a, the value compared below.
+ * Acceptance is not a claim that the bytes agree: NESRECOMP_NATIVE_PRG_GUARDS
+ * still checks every compiled byte, so a differing region falls back to the
+ * interpreter instead of running stale native code. */
+#if defined(__GNUC__)
+__attribute__((weak))
+#endif
+bool cyc_game_image_accepted(uint32_t prg_hash) {
+    (void)prg_hash;
+    return false;
+}
+
 #ifdef CYC_ORACLE
 int main(int argc, char **argv) {
 #else
@@ -1080,12 +1174,14 @@ static int host_main(int argc, char **argv) {
     unsigned spam_seed = 1;
     bool spam_dpad = true;
     bool acccoin = false, headless = false, frames_given = false;
+    int shortcut_action = 0;   /* 1 = desktop shortcut, 2 = Steam, then exit */
 #ifndef CYC_ORACLE
     const char *ring_out = NULL, *frame_log = NULL, *fds_bios = NULL;
     const char *fds_import_ips = NULL, *fds_export_ips = NULL, *fds_hle_arg = NULL;
     const char *present_out = NULL, *load_state = NULL, *mods_root = NULL;
     long present_every = 0;
     int present_w = 0, present_h = 0;
+    int replay_video[4] = {-1, 0, 0, 0}, replay_view = -1;
     int extra_scanlines = -1;
     int region = -1;
     int zapper_port = -1;
@@ -1230,11 +1326,25 @@ static int host_main(int argc, char **argv) {
                 return 2;
             }
         }
+        else if (!strcmp(argv[i], "--replay-video") && i + 1 < argc) {
+            char tail;
+            if (sscanf(argv[++i], "%d,%d,%d,%d%c", &replay_video[0], &replay_video[1],
+                       &replay_video[2], &replay_video[3], &tail) != 4 || replay_video[0] < 0) {
+                fprintf(stderr, "--replay-video: MODE,WIDTH,DRAWABLE_W,DRAWABLE_H\n"); return 2;
+            }
+        }
+        else if (!strcmp(argv[i], "--replay-view") && i + 1 < argc) {
+            char tail;
+            if (sscanf(argv[++i], "%d%c", &replay_view, &tail) != 1 || replay_view < 0) {
+                fprintf(stderr, "--replay-view: nonnegative view mode\n"); return 2;
+            }
+        }
         else if (!strcmp(argv[i], "--save-state") && i + 1 < argc) {
             if (!add_state_save(argv[++i])) { fprintf(stderr, "--save-state: FRAME:FILE\n"); return 2; }
             headless = true;
         }
         else if (!strcmp(argv[i], "--load-state") && i + 1 < argc) load_state = argv[++i], headless = true;
+        else if (!strcmp(argv[i], "--replay-exact")) replay_exact = true, headless = true;
         else if (!strcmp(argv[i], "--mods-root") && i + 1 < argc) mods_root = argv[++i];
         else if ((!strcmp(argv[i], "--virtual-pad") || !strcmp(argv[i], "--exit-after") ||
                   !strcmp(argv[i], "--config") || !strcmp(argv[i], "--tcp")) && i + 1 < argc) {
@@ -1255,6 +1365,10 @@ static int host_main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--ram-view-list") && i + 1 < argc) view_list = argv[++i], headless = true;
 #endif
         else if (argv[i][0] != '-' && !rom_path) rom_path = argv[i];
+        /* The launcher's two utilities, reachable without the window so they
+         * can be scripted and checked. <rom> selects the image they describe. */
+        else if (!strcmp(argv[i], "--desktop-shortcut")) shortcut_action = 1;
+        else if (!strcmp(argv[i], "--steam-shortcut")) shortcut_action = 2;
 #ifndef CYC_ORACLE
         else if (cyc_session_take_option(argc, argv, &i, &bad_option)) {
             if (bad_option) { fprintf(stderr, "%s needs a value\n", argv[i]); return 2; }
@@ -1268,6 +1382,27 @@ static int host_main(int argc, char **argv) {
 #ifndef CYC_ORACLE
     s_saves_enabled = !no_save;
     if (!rom_path) rom_path = cyc_native_fds_image_path;   /* game.toml [fds] image */
+#if defined(CYC_LAUNCHER_SHORTCUTS)
+    if (shortcut_action) {
+        /* The launcher buttons, without the window: what <rom> describes. */
+        const char *label = cyc_native_display_name ? cyc_native_display_name : "Legend Of Zelda NES";
+        char args[1024], err[256];
+        snprintf(args, sizeof args, "\"%s\"", rom_path ? rom_path : "");
+        err[0] = 0;
+        const int ok = shortcut_action == 2
+            ? launcher_steam_shortcut(NULL, args, label, NULL, err, sizeof err)
+            : launcher_desktop_shortcut(NULL, args, label, err, sizeof err);
+        if (!ok) { fprintf(stderr, "%s\n", err[0] ? err : "failed"); return 2; }
+        printf("%s\n", shortcut_action == 2 ? "steam shortcut added (restart Steam to see it)"
+                                            : "desktop shortcut created");
+        return 0;
+    }
+#else
+    if (shortcut_action) {
+        fprintf(stderr, "This launcher build does not provide shortcut creation.\n");
+        return 2;
+    }
+#endif
     if (headless && mods_root) {
         char err[512];
         if (!cyc_session_mods_init(mods_root, err, sizeof(err))) {
@@ -1310,7 +1445,7 @@ session_restart:
                         "            [--fds-hle auto-swap,fast-load|all|off] [--realtime]\n"
                         "       [--save-state F:FILE] [--load-state FILE] [--mods-root DIR]\n"
                         "       [--region ntsc|pal] (game default, or NES 2.0 header)\n"
-                        "       [--extra-scanlines N] MMC1/MMC3 CPU budget enhancement, 0..262 (0: stock)\n"
+                        "       [--extra-scanlines N] MMC1/UxROM/MMC3 CPU budget enhancement, 0..262 (0: stock)\n"
                         "       [--zapper-port N] [--zapper-input FILE] FRAME X Y TRIGGER schedule\n"
                         "       window: [--pause-unfocused] [--tcp PORT] [--config FILE]\n"
                         "       [--present-out FILE [--present-every N] [--present-size WxH]]\n",
@@ -1454,7 +1589,12 @@ session_restart:
     if (identity_region < 0) identity_region = CYC_GAME_REGION;
 #endif
     if (identity_region < 0) identity_region = cyc_cart_region();
-    if (cyc_native_program_name && !nes_cart_identity_compatible_region(&cart_info, cyc_native_cart_hash,
+    /* Keep the native cartridge metadata check for the compiled PRG.
+     * The title can declare other PRG identities for interpreter execution. */
+    const bool image_accepted = cyc_native_program_name &&
+        cyc_prg_hash() != cyc_native_prg_hash &&
+        cyc_game_image_accepted(cyc_prg_hash());
+    if (!image_accepted && cyc_native_program_name && !nes_cart_identity_compatible_region(&cart_info, cyc_native_cart_hash,
                                                                      identity_region == CYC_REGION_PAL)) {
         cyc_diagnostics_error("Cartridge metadata differs from the compiled program; regenerate native code\n");
 #if defined(CYC_WITH_SDL)
@@ -1462,7 +1602,7 @@ session_restart:
 #endif
         return 2;
     }
-    if (cyc_native_program_name && cyc_prg_hash() != cyc_native_prg_hash) {
+    if (!image_accepted && cyc_native_program_name && cyc_prg_hash() != cyc_native_prg_hash) {
 #ifdef CYC_INTERP_ON_ROM_MISMATCH
         /* Opt-in (projects whose ROM changes between builds, e.g. a translation edited and rebuilt without
          * recompiling): same cartridge metadata, different program data. The native code was generated from one
@@ -1480,6 +1620,19 @@ session_restart:
         if (!headless) cyc_sdl_error_box("Cannot start game", "The selected ROM's program data differs from this build. Select the matching original ROM in the launcher.");
 #endif
         return 2;
+    }
+    /* An accepted image that is not the compiled one may not be reproduced by
+     * the compiled blocks: the compiler bakes the ROM bytes it can prove (see
+     * the "folds the ROM bytes at its address to constants" note in
+     * cyc_recomp.h), so folded data reads differ even when the instruction
+     * bytes agree - measured as a per-cycle trace divergence with identical
+     * memory and registers. The cycle-accurate interpreter is exact for any
+     * image, so such an image runs on it instead. */
+    if (image_accepted && cyc_prg_hash() != cyc_native_prg_hash && cyc_run_native) {
+        cyc_run_native = false;
+        cyc_diagnostics_note("image %08X accepted; not the compiled image, running the cycle interpreter", cyc_prg_hash());
+        fprintf(stderr, "accepted image %08X is not the image this build compiled; running on the cycle-accurate interpreter\n",
+                cyc_prg_hash());
     }
 #endif
     /* Windowed cartridges use the same save convention as disk games.
@@ -1504,7 +1657,14 @@ session_restart:
     }
 #endif
     online_from_lobby=nes_netplay_pending()!=0;cyc_net_prepare(&netcfg);
-    if(netcfg.enabled&&(fds||acccoin||spam_page>=0||input_file||load_state||zapper_input||barcode||disk_event_count||zapper_port>0)) {
+    bool test_route=false;
+#ifdef NESRECOMP_NET_TEST_BOOT
+    /* Fixture builds may sample the existing SDL route as local input;
+     * published rows still pass through the normal network admission path. */
+    const char *test_fixture=getenv("NES_NET_TEST_BOOT");
+    test_route=!headless&&test_fixture&&*test_fixture;
+#endif
+    if(netcfg.enabled&&(fds||acccoin||spam_page>=0||(input_file&&!test_route)||load_state||zapper_input||barcode||disk_event_count||zapper_port>0)) {
         fprintf(stderr,"[cycle netplay] input scripts, load states, disk games and light guns are unavailable online\n");return 2;
     }
     /* The guest never reads or writes its personal save. Cartridge storage
@@ -1522,13 +1682,15 @@ session_restart:
         fprintf(stderr,"barcode requires Datach, 8/12/13 digits with valid checksum, and a positive module duration\n"); return 2;
     }
 #ifndef CYC_ORACLE
-    /* Mods: the window committed its catalog's selection when the launcher
-     * started the game (cyc_sdl_prelaunch); a headless run only with
-     * --mods-root. */
-    if (headless) {
+    /* Activate mods after the selected cartridge passes the host identity
+     * checks. A headless run only initializes a catalog with --mods-root. */
+    {
         char err[512];
         if (!cyc_session_mods_start(rom_path, err, sizeof(err))) {
             cyc_diagnostics_error("%s\n", err);
+#if defined(CYC_WITH_SDL)
+            if (!headless) cyc_sdl_error_box("Mods", err);
+#endif
             return 2;
         }
     }
@@ -1566,6 +1728,10 @@ session_restart:
     fds_save_powered_on();
     cyc_state_set_host(&HOST_STATE);
     if (present_w > 0) cyc_video_window_resized(present_w, present_h);
+    if (!cyc_session_start()) return 2;
+    if (extra_scanlines >= 0 && !cyc_set_extra_scanlines((unsigned)extra_scanlines)) {
+        fprintf(stderr, "--extra-scanlines requires an MMC1, UxROM or MMC3 cartridge\n"); return 2;
+    }
 #ifdef NESRECOMP_NET
     if(cyc_net_start(&netcfg,rom_path)!=0) {
         char why[96];snprintf(why,sizeof why,"%s",nes_netplay_last_error());
@@ -1580,11 +1746,18 @@ session_restart:
     }
 #endif
     cyc_diagnostics_note("initializing game presentation");
-    if (!cyc_session_start()) return 2;
-    cyc_diagnostics_note("game presentation ready");
-    if (extra_scanlines >= 0 && !cyc_set_extra_scanlines((unsigned)extra_scanlines)) {
-        fprintf(stderr, "--extra-scanlines requires an MMC1 or MMC3 cartridge\n"); return 2;
+    if (replay_view >= 0) {
+        const CycHostExtras *x = cyc_session_extras();
+        if (!replay_exact || !x || !x->set_view_mode || !x->set_view_mode(x->ctx, replay_view)) {
+            fprintf(stderr, "--replay-view: unavailable view mode\n"); return 2;
+        }
     }
+    if (replay_video[0] >= 0 && (!replay_exact ||
+        !cyc_video_restore(replay_video[0], replay_video[1], replay_video[2], replay_video[3]))) {
+        fprintf(stderr, "--replay-video: invalid geometry\n"); return 2;
+    }
+    cyc_diagnostics_note("game presentation ready");
+
 #endif
 
 #if defined(CYC_WITH_SDL) && !defined(CYC_ORACLE)
@@ -1693,6 +1866,9 @@ session_restart:
         frame = s_loaded_frame;
         /* what happened before the state is already in it */
         while (disk_event_next < disk_event_count && disk_events[disk_event_next].frame < frame) disk_event_next++;
+        cyc_cheat_seek(frame);
+        /* a swap the checkpoint had in flight is in the input file as eject/insert lines */
+        if (replay_exact && cyc_is_fds()) cyc_disk_action_cancel(cyc_host_disk_action());
         printf("state: loaded %s, continuing at frame %ld\n", load_state, frame);
     }
     if (zapper_input) {
@@ -1703,8 +1879,12 @@ session_restart:
         while (zapper_next < zapper_count && zapper_steps[zapper_next].frame < frame) zapper_next++;
     }
     /* An explicit command-line choice overrides a loaded state's selection. */
-    if (extra_scanlines >= 0 && !cyc_set_extra_scanlines((unsigned)extra_scanlines)) {
-        fprintf(stderr, "--extra-scanlines requires an MMC1 or MMC3 cartridge\n"); return 2;
+    if (extra_scanlines >= 0
+#ifdef NESRECOMP_NET
+        && !nes_netplay_active()
+#endif
+        && !cyc_set_extra_scanlines((unsigned)extra_scanlines)) {
+        fprintf(stderr, "--extra-scanlines requires an MMC1, UxROM or MMC3 cartridge\n"); return 2;
     }
 #endif
 #ifndef CYC_ORACLE
@@ -1735,15 +1915,13 @@ session_restart:
 #else
         zapper_tick(frame);
         if (disk_event_count) disk_tick(frame);
-        cyc_host_disk_frame(emulated_ms(frame), frame);
+        if (!replay_exact) cyc_host_disk_frame(emulated_ms(frame), frame);
         observe_frame = frame;
         double frame_start = wall_seconds();
+        if (!online && cheat_count) cyc_cheat_frame(frame);
         cyc_session_frame_begin();
         cyc_run_frame();
         cyc_session_frame_end();
-#ifdef NESRECOMP_NET
-        if(online)cyc_net_finish();
-#endif
         fds_save_frame(frame + 1);
         if (cyc_is_fds() && cyc_fds_hle_loading()) {
             load_frames++;
@@ -1773,6 +1951,12 @@ session_restart:
                 if(wav_f&&!replay){fwrite(pcm, sizeof(int16_t), n, wav_f);wav_samples += (uint32_t)n;}
             }
         }
+#ifdef NESRECOMP_NET
+        /* Audio extras may retain synthesizer state (for example donor
+         * effects). Finish it before publishing this tick's snapshot, so
+         * historical and fresh live-tip baselines share one boundary. */
+        if(online)cyc_net_finish();
+#endif
 #ifndef CYC_ORACLE
         if(replay){frame=(long)cyc_ring_frame;next_frame=wall_seconds();continue;}
 #endif

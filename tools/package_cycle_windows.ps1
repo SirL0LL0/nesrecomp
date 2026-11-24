@@ -57,10 +57,53 @@ try {
         New-Item -ItemType Directory -Path (Join-Path $stage 'mods') | Out-Null
         Copy-Item -LiteralPath $preloaded -Destination (Join-Path $stage 'mods/packages') -Recurse
     }
+    # Framework packages the build staged beside the executable (nesrecomp.*,
+    # e.g. the default-on replay capture: nesrecomp_cyc_stage_replay_package).
+    $built = Join-Path $bin 'mods/packages'
+    if (Test-Path -LiteralPath $built) {
+        foreach ($package in Get-ChildItem -LiteralPath $built -Directory -Filter 'nesrecomp.*') {
+            $destination = Join-Path $stage 'mods/packages'
+            New-Item -ItemType Directory -Path $destination -Force | Out-Null
+            if (-not (Test-Path -LiteralPath (Join-Path $destination $package.Name))) {
+                Copy-Item -LiteralPath $package.FullName -Destination $destination -Recurse
+            }
+        }
+    }
     $licenses = @{
         'NESRecomp-LICENSE.txt' = (Join-Path $EngineRoot 'LICENSE')
         'SDL2-COPYING.txt' = (Join-Path $EngineRoot 'runner/external/SDL2/COPYING.txt')
+        'recomp-ui-LICENSE.txt' = (Join-Path $RecompUi 'LICENSE')
         'ImGui-LICENSE.txt' = (Join-Path $RecompUi 'src/third_party/imgui/LICENSE.txt')
+    }
+    # FetchContent can be overridden independently of the engine checkout.
+    # Use the sources that configured this binary, including non-default RB roots.
+    foreach ($dependency in @(
+        @{ Cache = 'recomp_net_SOURCE_DIR'; Notice = 'recomp-net-LICENSE.txt' },
+        @{ Cache = 'retcomm_rbengine_SOURCE_DIR'; Notice = 'retcomm-rbengine-LICENSE.txt' }
+    )) {
+        $sourceRoot = Cache-Path $dependency.Cache ''
+        if ($sourceRoot) { $licenses[$dependency.Notice] = Join-Path $sourceRoot 'LICENSE' }
+    }
+    # These are the fonts in recomp-ui's runtime manifest. The notices include
+    # their upstream copyright statements and full redistribution licenses.
+    foreach ($font in @(
+        @{ File = 'LatoLatin-Regular.ttf'; Notice = 'LatoLatin-OFL.txt' },
+        @{ File = 'LatoLatin-Bold.ttf'; Notice = 'LatoLatin-OFL.txt' },
+        @{ File = 'NotoSansSymbols2-Regular.ttf'; Notice = 'NotoSansSymbols2-OFL.txt' },
+        @{ File = 'OpenMoji-black-glyf.ttf'; Notice = 'OpenMoji-LICENSE.txt' }
+    )) {
+        if (Test-Path -LiteralPath (Join-Path $stage "assets/fonts/$($font.File)")) {
+            $licenses[$font.Notice] = Join-Path $PSScriptRoot "release-licenses/$($font.Notice)"
+        }
+    }
+    if (Test-Path -LiteralPath (Join-Path $stage 'libstdc++-6.dll')) {
+        $compiler = Cache-Path 'CMAKE_CXX_COMPILER' ''
+        if (-not $compiler) { throw 'Missing compiler identity for GNU runtime notices.' }
+        $compilerPrefix = Split-Path -Parent (Split-Path -Parent $compiler)
+        foreach ($name in 'COPYING.LIB', 'COPYING.RUNTIME', 'COPYING3', 'README') {
+            $licenses["GCC-$name.txt"] = Join-Path $compilerPrefix "share/licenses/gcc-libs/$name"
+        }
+        $licenses['libwinpthread-COPYING.txt'] = Join-Path $compilerPrefix 'share/licenses/libwinpthread/COPYING'
     }
     # Some local game projects do not yet carry a separate license file.
     # Bundle it when declared; the required framework/dependency notices stay.
@@ -76,9 +119,9 @@ $Title - cycle-accurate NESRecomp
 
 No ROM is included. Select your matching original ROM at first launch.
 Arrow keys: D-pad. Z: A. X: B. Enter: Start. Backslash: Select.
-Escape: menu. Hold Tab: fast-forward. F8/F9: save/load cycle state.
+Escape: menu. Hold Tab: fast-forward. F7: save-state browser. F8: rewind.
 Gamepads and remapping are supported; use Controls (config.ini).
-Legacy binary save states require the retained legacy backend.
+Save states are specific to this build.
 $GameNotes
 "@
     if ($startupDiagnostics) {

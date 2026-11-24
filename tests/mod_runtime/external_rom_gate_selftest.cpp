@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -414,6 +415,34 @@ int main() {
     }
 
     {
+        const fs::path root=base/"netplay-source", source=base/"netplay-source.z64";
+        write_bytes(source,bytes);write_catalog(root,source);
+        std::string error;expect(initialize(root,error),"netplay source initializes");
+        std::ifstream before_file(root/"state.toml");
+        const std::string before((std::istreambuf_iterator<char>(before_file)),{});
+        activations=0;expect(nes_mod_runtime_commit_netplay_c(nullptr)==1,"vanilla netplay commit succeeds");
+        expect(nes_mod_external_rom_path(kPackageId,kFeatureId,"source-rom")==nullptr,"netplay source cannot populate committed plugin lookup");
+        const char* selected=nes_mod_netplay_external_rom_path(kPackageId,kFeatureId,"source-rom");
+        expect(selected && fs::path(selected)==source,"trusted preboot lookup returns verified local selection");
+        expect(nes_mod_netplay_external_rom_path(kPackageId,"other-feature","source-rom")==nullptr,"preboot source rejects wrong feature");
+        expect(nes_mod_netplay_external_rom_path(kPackageId,kFeatureId,"wrong-resource")==nullptr,"preboot source rejects wrong resource");
+        NESRecomp::mod_runtime_activate_plugins();expect(activations==0,"source lookup leaves vanilla activation plan empty");
+        expect(nes_mod_external_rom_path(kPackageId,kFeatureId,"source-rom")==nullptr,"source lookup never authorizes plugin lookup");
+        std::ifstream after_file(root/"state.toml");
+        const std::string after((std::istreambuf_iterator<char>(after_file)),{});
+        expect(before==after,"source lookup preserves offline selections");
+        const auto timestamp=fs::last_write_time(source);
+        {std::fstream file(source,std::ios::in|std::ios::out|std::ios::binary);file.seekp(4096);file.put(1);}
+        fs::last_write_time(source,timestamp);
+        expect(nes_mod_netplay_external_rom_path(kPackageId,kFeatureId,"source-rom")==nullptr,"preboot source force-rehashes even unchanged size and timestamp");
+        fs::remove(source);
+        expect(nes_mod_netplay_external_rom_path(kPackageId,kFeatureId,"source-rom")==nullptr,"preboot source rejects missing file after earlier success");
+        write_bytes(source,bytes);
+        (void)NESRecomp::mod_runtime_initialize(root,"wrong-game","00000000",&error);
+        expect(nes_mod_netplay_external_rom_path(kPackageId,kFeatureId,"source-rom")==nullptr,"preboot source rejects wrong target");
+    }
+
+    {
         const fs::path root = base / "duplicate-id";
         write_catalog(root, z64, "n64", true);
         std::string error;
@@ -421,6 +450,31 @@ int main() {
                "duplicate package-scoped resource id rejects catalog");
         expect(error.find("invalid external ROM resource") != std::string::npos,
                "duplicate id reports external ROM manifest error");
+    }
+
+    {   /* shared = true lets two features of a package use one picked file */
+        auto write_shared = [&](const fs::path& root, const char* second_identity) {
+            const fs::path package = root / "packages" / kPackageId / "1.0.0";
+            fs::create_directories(package);
+            std::ofstream manifest(package / "manifest.toml", std::ios::trunc);
+            manifest << "format_version = 1\nid = \"" << kPackageId << "\"\nversion = \"1.0.0\"\n"
+                     << "name = \"Shared\"\nresolver = \"declarative\"\n\n[[target]]\ngame_id = \"test-game\"\n"
+                     << "rom_crc32 = \"00000000\"\n\n";
+            for (const char* feature : {"one", "two"})
+                manifest << "[[feature]]\nid = \"" << feature << "\"\nname = \"F\"\ndefault_enabled = false\n\n";
+            int n = 0;
+            for (const char* feature : {"one", "two"})
+                manifest << "[[external_rom]]\nfeature = \"" << feature << "\"\nid = \"donor\"\nlabel = \"Donor\"\n"
+                         << "format = \"raw\"\nidentity = \"" << (n++ ? second_identity : "Donor image") << "\"\n"
+                         << "size = " << kRomSize << "\nshared = true\nnormalized_sha1 = \"" << kSha1 << "\"\n\n";
+        };
+        const fs::path same = base / "shared-same", differ = base / "shared-differ";
+        write_shared(same, "Donor image");
+        write_shared(differ, "Another image");
+        std::string error;
+        expect(initialize(same, error), "identical shared resources of two features are accepted");
+        error.clear();
+        expect(!initialize(differ, error), "shared resources that differ are rejected");
     }
 
     std::error_code cleanup_error;

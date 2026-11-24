@@ -244,6 +244,43 @@ static void evaluation(void)
     cyc_input_eval(&b, &f, &st);
     CHECK(st.buttons[0] == 0x80);
     memset(keys, 0, sizeof(keys));
+
+    /* shortcut_off allows rebinding the DISK shortcut key */
+    b.button[0][0].key = SDL_SCANCODE_D; /* remap A button to D key */
+    b.shortcut_off = 1u << CYC_SC_DISK;  /* not FDS */
+    keys[SDL_SCANCODE_D] = 1;
+    f = frame(0);
+    cyc_input_eval(&b, &f, &st);
+    CHECK(st.buttons[0] & 0x80);         /* A button */
+    CHECK(!st.shortcut[CYC_SC_DISK]);    /* not DISK shortcut */
+    b.shortcut_off = 0;                  /* now it's FDS again */
+    cyc_input_eval(&b, &f, &st);
+    CHECK(st.buttons[0] == 0);           /* not A button */
+    CHECK(st.shortcut[CYC_SC_DISK]);     /* DISK shortcut */
+    memset(keys, 0, sizeof(keys));
+
+    /* A cartridge must also release the reserved controller shoulder. */
+    cyc_bindings_default(&b);
+    b.button[0][0].pad = CYC_PAD_BUTTON(SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
+    f = frame(1);
+    f.pad_buttons[0] = 1u << SDL_CONTROLLER_BUTTON_LEFTSHOULDER;
+    b.shortcut_off = 1u << CYC_SC_DISK;
+    cyc_input_eval(&b, &f, &st);
+    CHECK(st.buttons[0] == 0x80);
+    CHECK(!st.shortcut[CYC_SC_DISK]);
+    b.shortcut_off = 0;
+    cyc_input_eval(&b, &f, &st);
+    CHECK(st.buttons[0] == 0);
+    CHECK(st.shortcut[CYC_SC_DISK]);
+
+    /* Suppressing Disk must not disable unrelated host shortcuts. */
+    b.shortcut_off = 1u << CYC_SC_DISK;
+    f.pad_buttons[0] = 0;
+    keys[SDL_SCANCODE_ESCAPE] = 1;
+    cyc_input_eval(&b, &f, &st);
+    CHECK(st.shortcut[CYC_SC_MENU]);
+    CHECK(!st.shortcut[CYC_SC_DISK]);
+    memset(keys, 0, sizeof(keys));
 }
 
 typedef struct { int loads; char value[32]; } GameKeys;
@@ -309,9 +346,11 @@ static void persistence(const char *dir)
     cyc_settings_default(&s);
     CHECK(!cyc_settings_load(&s, path, NULL, NULL));               /* no file: defaults stay */
     CHECK(s.hd_resolution == 0);
+    CHECK(s.audio_synthesis == 0);
     /* change every field */
     s.window_scale = 5; s.fullscreen = 2; s.integer_scale = 0; s.linear_filter = 1;
     s.audio_enabled = 0; s.volume = 35; s.skip_launcher = 1;
+    s.audio_synthesis = 1;
     s.rewind_enabled = 0; s.rewind_depth = 150; s.rewind_interval = 15;
     s.hdpack_enabled = 0;
     s.hd_resolution = 16;
@@ -338,6 +377,7 @@ static void persistence(const char *dir)
     CHECK(cyc_settings_load(&back, path, stderr, NULL));
     CHECK(back.window_scale == 5 && back.fullscreen == 2 && back.integer_scale == 0 && back.linear_filter == 1);
     CHECK(back.audio_enabled == 0 && back.volume == 35 && back.skip_launcher == 1);
+    CHECK(back.audio_synthesis == 1);
     CHECK(back.rewind_enabled == 0 && back.rewind_depth == 150 && back.rewind_interval == 15);
     CHECK(!back.hdpack_enabled && !strcmp(back.hdpack_dir,s.hdpack_dir));
     CHECK(back.hd_resolution == 16);
@@ -431,13 +471,100 @@ static void persistence(const char *dir)
     remove(logpath);
 }
 
+static void game_actions(const char *dir)
+{
+    static const CycInputProfile profile = {
+        "test-actions", {"Previous", "Next"}, {"Q", NULL},
+        {"leftshoulder", "rightshoulder"}, {"none", "leftstick+rightstick"}
+    };
+    CycBindings b; cyc_bindings_default(&b);
+    for (int p = 0; p < CYC_INPUT_PLAYERS; p++) for (int i = 0; i < CYC_GAME_BUTTONS; i++)
+        CHECK(b.game_button[p][i].key == 0 && b.game_button[p][i].pad == 0);
+    cyc_bindings_profile(&b, &profile);
+    uint8_t keys[SDL_NUM_SCANCODES] = {0};
+    CycInputFrame f = {0}; f.keys = keys; f.key_count = SDL_NUM_SCANCODES; f.pad_count = 2;
+    f.pad_buttons[0] = (1u << SDL_CONTROLLER_BUTTON_LEFTSHOULDER) | (1u << SDL_CONTROLLER_BUTTON_A);
+    f.pad_buttons[1] = 1u << SDL_CONTROLLER_BUTTON_RIGHTSHOULDER;
+    CycInputState s; cyc_input_eval(&b, &f, &s);
+    CHECK(s.buttons[0] == 0x80 && s.buttons[1] == 0);
+    CHECK(s.game_buttons[0] == CYC_GAME_L && s.game_buttons[1] == CYC_GAME_R);
+    CHECK(!s.shortcut[CYC_SC_DISK] && !s.shortcut[CYC_SC_MENU]);
+    f.pad_buttons[0] = (1u << SDL_CONTROLLER_BUTTON_LEFTSHOULDER) | (1u << SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+    cyc_input_eval(&b, &f, &s); CHECK(s.game_buttons[0] == (CYC_GAME_L | CYC_GAME_R));
+    f.pad_buttons[0] = (1u << SDL_CONTROLLER_BUTTON_LEFTSTICK) | (1u << SDL_CONTROLLER_BUTTON_RIGHTSTICK);
+    cyc_input_eval(&b, &f, &s); CHECK(s.shortcut[CYC_SC_MENU] && !s.game_buttons[0]);
+    f.pad_buttons[0] = 0; keys[SDL_SCANCODE_Q] = 1;
+    cyc_input_eval(&b, &f, &s); CHECK(s.game_buttons[0] == CYC_GAME_L);
+    b.shortcut[CYC_SC_MENU].key = SDL_SCANCODE_Q;
+    cyc_input_eval(&b, &f, &s); CHECK(s.shortcut[CYC_SC_MENU] && !s.game_buttons[0]);
+    char path[1024]; snprintf(path, sizeof path, "%s/game-actions.ini", dir);
+    FILE *file = fopen(path, "w"); CHECK(file != NULL);
+    fputs("[Gamepad.Shortcuts]\nmenu = rightshoulder\ndisk = leftshoulder\n[Gamepad.Player1]\nr = none\n", file); fclose(file);
+    CycSettings settings; cyc_settings_default(&settings); cyc_bindings_profile(&settings.bind, &profile);
+    CHECK(cyc_settings_load(&settings, path, NULL, NULL));
+    cyc_settings_profile(&settings, &profile);
+    CHECK(settings.bind.shortcut[CYC_SC_MENU].pad == CYC_PAD_COMBO((1u << SDL_CONTROLLER_BUTTON_LEFTSTICK) | (1u << SDL_CONTROLLER_BUTTON_RIGHTSTICK)));
+    CHECK(settings.bind.shortcut[CYC_SC_DISK].pad == 0 && settings.bind.game_button[0][1].pad == 0);
+    settings.bind.shortcut[CYC_SC_MENU].pad = CYC_PAD_BUTTON(SDL_CONTROLLER_BUTTON_START);
+    CHECK(cyc_settings_save(&settings, path, NULL));
+    CycSettings back; cyc_settings_default(&back); cyc_bindings_profile(&back.bind, &profile);
+    CHECK(cyc_settings_load(&back, path, NULL, NULL)); cyc_settings_profile(&back, &profile);
+    CHECK(back.bind.shortcut[CYC_SC_MENU].pad == settings.bind.shortcut[CYC_SC_MENU].pad);
+    CHECK(back.bind.game_button[0][0].key == SDL_SCANCODE_Q && back.bind.game_button[0][1].pad == 0);
+    CHECK(!strcmp(back.input_profile, profile.id)); remove(path);
+}
+
+static void fullscreen_chord(void)
+{
+    CycBindings b; cyc_bindings_default(&b);
+    CycInputFrame f = frame(0); CycInputState out;
+    b.source[1] = 1; b.button[1][3].key = SDL_SCANCODE_RETURN;
+    const int alts[] = {SDL_SCANCODE_LALT, SDL_SCANCODE_RALT};
+    const int enters[] = {SDL_SCANCODE_RETURN, SDL_SCANCODE_KP_ENTER};
+    for (int a = 0; a < 2; a++) for (int e = 0; e < 2; e++) {
+        memset(keys, 0, sizeof keys); keys[alts[a]] = keys[enters[e]] = 1;
+        b.button[0][3].key = enters[e];
+        cyc_input_eval(&b, &f, &out);
+        CHECK(out.shortcut[CYC_SC_FULLSCREEN]);
+        CHECK(!(out.buttons[0] & 0x10) && !(out.buttons[1] & 0x10));
+        keys[alts[a]] = 0; cyc_input_eval(&b, &f, &out);
+        CHECK(!out.shortcut[CYC_SC_FULLSCREEN] && (out.buttons[0] & 0x10));
+    }
+    memset(keys, 0, sizeof keys);
+    keys[b.shortcut[CYC_SC_FULLSCREEN].key] = 1;
+    cyc_input_eval(&b, &f, &out); CHECK(out.shortcut[CYC_SC_FULLSCREEN]);
+    memset(keys, 0, sizeof keys);
+}
+
+static void settings_location(void)
+{
+#ifndef _WIN32
+    const char *image = getenv("APPIMAGE");
+    char *saved = image ? strdup(image) : NULL;
+    char ordinary[1024];
+    unsetenv("APPIMAGE");
+    snprintf(ordinary, sizeof(ordinary), "%s", cyc_settings_default_path());
+    setenv("APPIMAGE", "/tmp/NES game/My Game.AppImage", 1);
+    CHECK(!strcmp(cyc_settings_default_path(), "/tmp/NES game/config.ini"));
+    setenv("APPIMAGE", "relative.AppImage", 1);
+    CHECK(!strcmp(cyc_settings_default_path(), ordinary));
+    setenv("APPIMAGE", "", 1);
+    CHECK(!strcmp(cyc_settings_default_path(), ordinary));
+    if (saved) { setenv("APPIMAGE", saved, 1); free(saved); }
+    else unsetenv("APPIMAGE");
+#endif
+}
+
 int main(int argc, char **argv)
 {
+    settings_location();
     text_forms();
     defaults();
     evaluation();
+    fullscreen_chord();
     logical_seats();
     persistence(argc > 1 ? argv[1] : ".");
+    game_actions(argc > 1 ? argv[1] : ".");
     printf("input_test: %u checks passed\n", checks);
     return 0;
 }

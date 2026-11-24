@@ -18,6 +18,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 
 #include "cyc_host_extras.h"
@@ -32,6 +33,10 @@ const CycHostExtras *cyc_session_extras(void);
  * *i) and return true; *bad when its value is missing. */
 bool cyc_session_take_option(int argc, char **argv, int *i, bool *bad);
 void cyc_session_print_options(FILE *f);
+/* The game's options this run took, as "OPTION --name [value]" lines (the
+ * diagnostic replay records them so playback runs the same game). */
+size_t cyc_session_taken_options(char *out, size_t cap);
+extern uint32_t cyc_session_mods_revision;
 
 /* The mod catalog (root NULL: none this run). False only for a catalog that
  * cannot be read. */
@@ -55,6 +60,7 @@ void cyc_session_input(uint8_t buttons[2]);
 /* Publish all logical seats before input/frame callbacks. Physical NES ports
  * still consume only the first two bytes. Other seats are for trusted mods. */
 void cyc_session_logical_input(const uint8_t *buttons, unsigned seats);
+void cyc_session_game_input(const uint32_t *buttons, unsigned seats);
 unsigned cyc_session_audio_rate(unsigned fallback);
 void cyc_session_audio_mix(int16_t *samples, size_t count);
 void cyc_session_event(const void *event, int player);

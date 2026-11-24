@@ -63,12 +63,14 @@
 /* Includes high-resolution texture packs. These are presentation dimensions;
  * the hardware picture remains 256 x 240. */
 #define CYC_PRESENT_MAX_DIMENSION 8192
+#define CYC_HOST_EXTRAS_HAS_NETPLAY_VALUE_POLICY 1
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 struct RecompRuntimeUiItem;
 struct RecompRuntimeUiCallbacks;
+struct CycInputProfile;
 
 typedef struct {
     const char *name;         /* "--widescreen" */
@@ -105,6 +107,44 @@ typedef struct CycHostExtras {
     unsigned audio_rate;
     void (*audio_mix)(void *ctx, int16_t *samples, size_t count);
     void (*state_loaded)(void *ctx);
+    const struct CycInputProfile *input_profile; /* optional title-specific binding defaults */
+    /* Optional ImGui overlay. If ui_is_open returns true, the host treats the
+     * overlay as open: the game is paused, keyboard/controller navigation is
+     * routed to the overlay, and cyc_ui_render calls ui_render inside the
+     * ImGui frame (after NewFrame, before Render). A game that needs a dynamic
+     * in-game browser but not a built-in engine slot uses this. */
+    bool (*ui_is_open)(void *ctx);
+    void (*ui_render)(void *ctx);
+    /* Explicit permission for a title-owned value row (or standard ViewMode)
+     * during an active match. NULL retains the netplay lock. Approve only
+     * presentation choices that preserve the sealed simulation profile; the
+     * ordinary setter still validates/applies the value. Actions, mod rows,
+     * disk/FDS settings and state operations cannot use this exception. */
+    bool (*menu_netplay_value_allowed)(void *ctx, const struct RecompRuntimeUiItem *item, int value);
+    /* Optional initial normal-window width (in 240-row picture pixels) when
+     * the active video mode is Fit. Zero preserves the picture-sized default.
+     * Does not select Fit, override a saved mod/aspect choice, change the
+     * saved window scale/fullscreen mode, or affect headless presentation. */
+    int initial_fit_width;
+    /* Pictures between machine frames (window only). With present_rate (Hz)
+     * above the machine's frame rate and present_phase set, the window
+     * presents again while it waits for the next machine frame, about
+     * present_rate times a second, first calling present_phase with how far
+     * through the frame period that picture falls (0 < phase < 1). present
+     * then composes the in-between picture (a camera moved on by that
+     * fraction of a frame). The machine frame's own picture is phase 0: the
+     * game resets its phase when the frame ends. Nothing runs between
+     * frames: input, audio and the machine are untouched. A game may change
+     * present_rate at any time (the window reads it each frame); 0 is off. */
+    unsigned present_rate;
+    void (*present_phase)(void *ctx, double phase);
+    /* The game promises that present, for an in-between picture (after a
+     * present_phase), reads nothing of the machine (no cyc_render_* or
+     * cyc_frame_* call): only what it copied when composing the machine
+     * frame's own picture. The window then runs the next machine frame on
+     * a second thread while it presents those pictures, so they stay evenly
+     * spaced even when a frame takes most of its time to emulate. */
+    bool present_from_snapshot;
 } CycHostExtras;
 
 const CycHostExtras *cyc_host_extras(void);
@@ -113,6 +153,15 @@ const CycHostExtras *cyc_host_extras(void);
  * Available before the launcher opens and before power_on / option callbacks.
  * Explicit command-line passwords may still be used without loading a save. */
 bool cyc_host_saves_enabled(void);
+
+/* Multi-image builds: a game may define this hook strongly to run one
+ * executable against several cartridge images whose executable regions agree.
+ * `prg_hash` is the loaded payload's FNV-1a; returning true skips both identity
+ * gates for that image. The compiled bytes are still verified per block
+ * (NESRECOMP_NATIVE_PRG_GUARDS), so a region that differs falls back to the
+ * interpreter instead of running stale native code. The default (weak)
+ * definition accepts only the image that was compiled. */
+bool cyc_game_image_accepted(uint32_t prg_hash);
 
 #ifdef __cplusplus
 }

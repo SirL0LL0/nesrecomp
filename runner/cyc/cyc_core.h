@@ -176,7 +176,7 @@ uint64_t cyc_cycle_count(void);
 /* Enhancement: 0 restores stock hardware timing; 1..262 adds blank lines
  * before NMI, increasing the game's CPU budget at the host's usual frame
  * rate. Audio clocks pause during those lines. Currently supported only on
- * MMC3 boards. This changes console timing and is separate from stock parity.
+ * MMC1, UxROM and MMC3 boards. This changes console timing and is separate from stock parity.
  * Set between frames. The selection and progress are saved in cycle states. */
 bool cyc_extra_scanlines_supported(void);
 unsigned cyc_extra_scanlines(void);
@@ -204,7 +204,24 @@ const uint8_t *cyc_frame_bg_opaque(void);
 /* Audio: signed 16-bit mono at the given rate. cyc_audio_enable returns false
  * if the machine has no audio output. */
 bool   cyc_audio_enable(int sample_rate);
+/* Fixed bootstrap policy. Unsupported hosts/boards retain the cycle executor. */
+bool   cyc_apu_operation_available(void);
+bool   cyc_apu_operation_select(bool native);
+/* Build opt-in; fixed before the first netplay frame, restored after shutdown. */
+bool   cyc_native_wait_available(void);
+bool   cyc_native_wait_select(bool native);
 size_t cyc_audio_read(int16_t *out, size_t max);
+/* Synthesis before the console's analog output stage. LEGACY is the existing
+ * per-sample box average and remains the default. BAND_LIMITED replaces that
+ * average with band-limited step synthesis of the post-mixer waveform. The
+ * selection takes effect at cyc_audio_enable and changes no emulated machine
+ * state: channel clocks, the nonlinear mixer and the output stage are shared. */
+typedef enum {
+    CYC_AUDIO_SYNTH_LEGACY,
+    CYC_AUDIO_SYNTH_BAND_LIMITED
+} CycAudioSynthesis;
+void             cyc_set_audio_synthesis(CycAudioSynthesis synthesis);
+CycAudioSynthesis cyc_audio_synthesis(void);
 /* Which console's analog output stage shapes the audio (hw_apu.c):
  *   NES      the front-loader's 90 Hz and 440 Hz high-pass and 14 kHz
  *            low-pass (nesdev APU Mixer);

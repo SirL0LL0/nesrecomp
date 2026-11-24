@@ -422,6 +422,9 @@ typedef struct {
     uint8_t  oam[256];
     uint8_t  palette[32];
     uint8_t  ciram[0x1000] /* upper 2 KiB belongs to four-screen cartridges */;
+#if NESRECOMP_PPU_FRAME
+    uint16_t frame_sprites[256],frame_sprite_line;
+#endif
 } HwPpu;
 
 extern HwPpu ppu;
@@ -444,6 +447,10 @@ bool    ppu_clock_cpu_tail(unsigned align);
  * independent device runs before calling the executor. */
 unsigned ppu_native_interval_limit(void);
 void    ppu_native_interval_run(unsigned cycles, unsigned align);
+#if NESRECOMP_PPU_FRAME
+void    frame_ppu_ticks(unsigned first, unsigned end);
+void    frame_ppu_mapper_changed(void);
+#endif
 unsigned hw_native_interval_limit(void);
 void    hw_native_interval_run(unsigned cycles);
 uint8_t ppu_read(uint16_t addr);
@@ -458,7 +465,25 @@ HW_INLINE bool ppu_nmi_output(void) { return ppu.nmi_enable && ppu.vblank; }
 void    apu_power_on(void);
 /* The APU's once-per-CPU-cycle clock (tick 0). */
 void    apu_cycle(void);
+/* Clock debt is host scheduling work. Observations and snapshots drain it. */
+#ifndef NESRECOMP_APU_OPERATION
+#define NESRECOMP_APU_OPERATION 0
+#endif
+#if NESRECOMP_APU_OPERATION
+extern unsigned apu_operation_pending, apu_operation_deadline;
+extern bool apu_operation_active;
+void apu_operation_sync(void);
+HW_ALWAYS_INLINE void apu_clock(void)
+{
+    if (apu_operation_active) ++apu_operation_pending;
+    else apu_cycle();
+}
+#else
+HW_ALWAYS_INLINE void apu_clock(void) { apu_cycle(); }
+#endif
 bool    apu_native_interval_ready(void);
+bool    apu_native_masked_irq_ready(void);
+unsigned apu_native_interval_limit(unsigned cycles);
 void    apu_native_interval_run(unsigned cycles);
 /* Tick 7: the IRQ input the CPU will poll, and the frame IRQ re-assertion. */
 void    apu_sample_irq(void);
@@ -481,6 +506,12 @@ void    hw_set_controller(int port, uint8_t buttons);
 /* Audio (hw_apu.c). */
 void    apu_audio_enable(bool on, int sample_rate);
 size_t  apu_audio_read(int16_t *out, size_t max);
+void    apu_set_audio_synthesis(CycAudioSynthesis synthesis);
+CycAudioSynthesis apu_audio_synthesis(void);
+/* Host sampler continuation, separate from the CPU-visible APU record.
+ * Loading validates the current output configuration before applying anything. */
+size_t  apu_output_save(void *out, size_t capacity);
+bool    apu_output_load(const void *data, size_t size, bool apply);
 /* The console output stage (cyc_set_console): 0 = by board, 1 = NES,
  * 2 = Famicom (CycConsole). apu_console() is the model in effect. */
 void    apu_set_console(int console);
@@ -488,10 +519,15 @@ int     apu_console(void);
 /* One output sample's level straight into the output stage, as the mixer's
  * per-sample average would be (tests: the stage's impulse response). */
 void    apu_debug_emit(double level);
+/* One CPU cycle's post-mixer level through the selected synthesizer, before
+ * the console output stage (tests: step and frequency responses). */
+void    apu_debug_synthesis_level(double level);
 /* The channels' current output levels: pulse 1, pulse 2, triangle, noise
  * (0-15) and DMC (0-127), and the APU's IRQ output. For co-simulation; the
  * tone generators only run while audio is enabled. */
 void    apu_channel_levels(uint8_t out[5]);
+/* Silence channels in the audio stream only (bit 0 P1, 1 P2, 2 triangle, 3 noise, 4 DMC); 0 restores all. */
+void    apu_set_audio_mute(uint8_t mask);
 bool    apu_irq_output(void);
 uint16_t apu_noise_lfsr(void);
 /* The DMC timer's free-running phase is not defined at power-on; lets a
