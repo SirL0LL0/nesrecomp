@@ -20,6 +20,18 @@ set(NESRECOMP_CYC_DIR ${CMAKE_CURRENT_LIST_DIR})
 include("${NESRECOMP_CYC_DIR}/../recomp_net.cmake")
 include(${NESRECOMP_CYC_DIR}/ppu_implementation.cmake)
 
+option(NESRECOMP_APU_OPERATION "Experimental timestamped native APU operation" OFF)
+option(NESRECOMP_NATIVE_WAIT_LOOPS "Enable qualified native CPU wait operations for this title" OFF)
+if(NESRECOMP_NATIVE_WAIT_LOOPS)
+    add_compile_definitions(NESRECOMP_NATIVE_WAIT_LOOPS=1)
+endif()
+if(NESRECOMP_APU_OPERATION)
+    # Only these two translation units own the producer and its clock cursor.
+    # Keep unrelated generated code/UI/libraries identical in matched builds.
+    set_property(SOURCE "${NESRECOMP_CYC_DIR}/hw_apu.c" "${NESRECOMP_CYC_DIR}/hw_machine.c"
+        APPEND PROPERTY COMPILE_DEFINITIONS NESRECOMP_APU_OPERATION=1)
+endif()
+
 set(NESRECOMP_CYC_SOURCES
     ${NESRECOMP_CYC_DIR}/cpu6502.c
     ${NESRECOMP_CYC_DIR}/cpu6502_interp.c
@@ -50,6 +62,8 @@ set(NESRECOMP_CYC_SOURCES
     ${NESRECOMP_CYC_DIR}/cyc_session.c
     ${NESRECOMP_CYC_DIR}/cyc_hooks.c
     ${NESRECOMP_CYC_DIR}/cyc_mod.c
+    ${NESRECOMP_CYC_DIR}/cyc_cheat.c
+    ${NESRECOMP_CYC_DIR}/cyc_replay.c
     ${NESRECOMP_CYC_DIR}/cyc_state.c
     ${NESRECOMP_CYC_DIR}/cyc_video.c
     ${NESRECOMP_CYC_DIR}/cyc_render.c
@@ -130,7 +144,8 @@ function(nesrecomp_cyc_enable_sdl target)
         return()
     endif()
     target_sources(${target} PRIVATE ${NESRECOMP_CYC_DIR}/cyc_sdl.c ${NESRECOMP_CYC_DIR}/cyc_input.c
-        ${NESRECOMP_CYC_DIR}/cyc_settings.c ${NESRECOMP_CYC_DIR}/cyc_tcp.c)
+        ${NESRECOMP_CYC_DIR}/cyc_settings.c ${NESRECOMP_CYC_DIR}/cyc_tcp.c
+        ${NESRECOMP_CYC_DIR}/cyc_chat.c ${NESRECOMP_CYC_DIR}/cyc_affinity.c)
     if(WIN32)
         target_link_libraries(${target} PRIVATE ws2_32)
     endif()
@@ -177,4 +192,74 @@ function(nesrecomp_cyc_enable_recomp_ui target)
     if(RUI_ROM_SHA256)
         target_compile_definitions(${target} PRIVATE "CYC_LAUNCHER_ROM_SHA256=\"${RUI_ROM_SHA256}\"")
     endif()
+endfunction()
+
+# The framework's replay-capture package (cyc_replay.h): the Mods feature "Replay
+# capture" (group Developer), ON by default - the one deliberate exception to
+# docs/MOD_PACKAGES.md "built-in features default to disabled". It targets one
+# game id and image identity, so it is generated next to the executable at
+# build-system generation time instead of being kept in every game; the trusted
+# plugin it names ("nesrecomp.replay-capture") is in the shared cyc_replay.c.
+# Called by nesrecomp_add_cycle_game(... MODS) for every mods title.
+function(nesrecomp_cyc_stage_replay_package target game_id rom_crc32)
+    string(TOLOWER "${rom_crc32}" crc)
+    file(GENERATE
+        OUTPUT "$<TARGET_FILE_DIR:${target}>/mods/packages/nesrecomp.developer.replay/1.0.0/manifest.toml"
+        CONTENT "format_version = 1
+id = \"nesrecomp.developer.replay\"
+version = \"1.0.0\"
+name = \"Replay Capture\"
+author = \"NESRecomp\"
+description = \"Keeps a rolling recording of your play so a bug can be reproduced exactly. Files stay on your computer.\"
+license = \"MIT\"
+resolver = \"declarative\"
+save_compatibility = \"stock\"
+
+[[target]]
+game_id = \"${game_id}\"
+rom_crc32 = \"${crc}\"
+
+[[feature]]
+id = \"replay-capture\"
+name = \"Replay capture\"
+description = \"Records the last hour of play (inputs and checkpoints, no ROM) in the diagnostics folder beside the program. To report a bug, quit the game, then zip the newest <game>-replay-* files there together with the session .log. Turn off to stop recording; it takes effect at once.\"
+group = \"Developer\"
+default_enabled = true
+
+[[plugin]]
+feature = \"replay-capture\"
+id = \"nesrecomp.replay-capture\"
+")
+endfunction()
+
+# Windowed mod-enabled titles carry this content-free, default-off package.
+function(nesrecomp_cyc_stage_chat_package target game_id rom_crc32)
+    string(TOLOWER "${rom_crc32}" crc)
+    file(GENERATE
+        OUTPUT "$<TARGET_FILE_DIR:${target}>/mods/packages/nesrecomp.twitch-chat/1.0.0/manifest.toml"
+        CONTENT "format_version = 1
+id = \"nesrecomp.twitch-chat\"
+version = \"1.0.0\"
+name = \"Twitch Chat\"
+author = \"NESRecomp\"
+description = \"Optional Twitch chat overlay and chat-driven game effects.\"
+license = \"MIT\"
+resolver = \"declarative\"
+save_compatibility = \"stock\"
+
+[[target]]
+game_id = \"${game_id}\"
+rom_crc32 = \"${crc}\"
+
+[[feature]]
+id = \"chat\"
+name = \"Twitch chat and effects\"
+description = \"Allows the separately started Twitch bridge to display chat and apply effects. Turning off clears messages and pending effects immediately. Game effects are blocked during online play.\"
+group = \"Streaming\"
+default_enabled = false
+
+[[plugin]]
+feature = \"chat\"
+id = \"nesrecomp.twitch-chat\"
+")
 endfunction()

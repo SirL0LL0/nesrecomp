@@ -14,6 +14,9 @@
 #include "cyc_recomp.h"
 #include "launcher_profile.h"
 #include "recomp_launcher.h"
+#if defined(CYC_MULTI_IMAGE) && NESRECOMP_ENABLE_MODS && defined(RECOMP_LAUNCHER_HAS_VERIFIED_ROM_CHANGED)
+#include "mod_runtime.h"
+#endif
 #ifdef NES_HOST_HAS_RECOMP_UI
 #include "nes_host_lobby.h"
 static int s_net_returned;
@@ -89,6 +92,12 @@ static void to_launcher(const CycSettings *s, RecompLauncherCSettings *io, const
         io->assist_key_bind[i] = s->bind.shortcut[shortcuts[i]].key;
         io->assist_pad_bind[i] = s->bind.shortcut[shortcuts[i]].pad;
     }
+    for (int p = 0; p < CYC_GAME_PLAYERS; p++) for (int b = 0; b < CYC_GAME_BUTTONS; b++) {
+        int slot = count + p * CYC_GAME_BUTTONS + b;
+        if (slot >= RECOMP_LAUNCHER_MAX_ASSIST_BINDINGS) continue;
+        io->assist_key_bind[slot] = s->bind.game_button[p][b].key;
+        io->assist_pad_bind[slot] = s->bind.game_button[p][b].pad;
+    }
 }
 
 static void from_launcher(const RecompLauncherCSettings *io, CycSettings *s, const int *shortcuts, int count)
@@ -126,6 +135,12 @@ static void from_launcher(const RecompLauncherCSettings *io, CycSettings *s, con
     for (int i = 0; i < count; ++i) {
         s->bind.shortcut[shortcuts[i]].key = io->assist_key_bind[i];
         s->bind.shortcut[shortcuts[i]].pad = io->assist_pad_bind[i];
+    }
+    for (int p = 0; p < CYC_GAME_PLAYERS; p++) for (int b = 0; b < CYC_GAME_BUTTONS; b++) {
+        int slot = count + p * CYC_GAME_BUTTONS + b;
+        if (slot >= RECOMP_LAUNCHER_MAX_ASSIST_BINDINGS) continue;
+        s->bind.game_button[p][b].key = io->assist_key_bind[slot];
+        s->bind.game_button[p][b].pad = io->assist_pad_bind[slot];
     }
 }
 
@@ -184,9 +199,10 @@ int cyc_ui_launcher(CycSettings *settings, const char *settings_path, const CycH
     static RecompLauncherCSettings io, defaults;
     static RecompLauncherCGameInfo gi;
     static char out_rom[1024], name[256];
-    static uint8_t sha[2][32];
+    static uint8_t sha[9][32];        /* the accepted images (up to 8) and the stock image of a built-in patch */
     static const char *const FDS_PATTERNS[] = { "*.fds", "*.qd" };
-    static const char *shortcut_labels[CYC_SC_COUNT];
+    static const char *shortcut_labels[RECOMP_LAUNCHER_MAX_ASSIST_BINDINGS];
+    static char game_labels[CYC_INPUT_PLAYERS][CYC_GAME_BUTTONS][96];
     static int default_key[RECOMP_LAUNCHER_MAX_ASSIST_BINDINGS], default_pad[RECOMP_LAUNCHER_MAX_ASSIST_BINDINGS];
     int shortcuts[CYC_SC_COUNT];
     int count = shortcut_list(fds, shortcuts);
@@ -196,12 +212,23 @@ int cyc_ui_launcher(CycSettings *settings, const char *settings_path, const CycH
     /* "Restore defaults" and the per-player / shortcut resets go back to these. */
     CycSettings d;
     cyc_settings_default(&d);
+    if (extras) cyc_bindings_profile(&d.bind, extras->input_profile);
     memset(&defaults, 0, sizeof(defaults));
     to_launcher(&d, &defaults, shortcuts, count);
     for (int i = 0; i < count; ++i) {
         shortcut_labels[i] = cyc_shortcut_label(shortcuts[i]);
         default_key[i] = d.bind.shortcut[shortcuts[i]].key;
         default_pad[i] = d.bind.shortcut[shortcuts[i]].pad;
+    }
+    for (int p = 0; p < CYC_GAME_PLAYERS; p++) for (int b = 0; b < CYC_GAME_BUTTONS; b++) {
+        int slot = count + p * CYC_GAME_BUTTONS + b;
+        if (slot >= RECOMP_LAUNCHER_MAX_ASSIST_BINDINGS) continue;
+        const char *label = extras && extras->input_profile && extras->input_profile->game_label[b] ?
+            extras->input_profile->game_label[b] : cyc_game_button_label(b);
+        snprintf(game_labels[p][b], sizeof game_labels[p][b], "Player %d: %s", p + 1, label);
+        shortcut_labels[slot] = game_labels[p][b];
+        default_key[slot] = d.bind.game_button[p][b].key;
+        default_pad[slot] = d.bind.game_button[p][b].pad;
     }
 
     memset(&gi, 0, sizeof(gi));
@@ -266,9 +293,16 @@ int cyc_ui_launcher(CycSettings *settings, const char *settings_path, const CycH
     gi.settings_bindings = 1;         /* every binding is the host's (config.ini) */
     /* The Mods screen (a game built with mods; recomp-ui's RECOMP_UI_ENABLE_MODS). */
     gi.mods = (const RecompLauncherCModProvider *)cyc_diagnostics_provider(mods);
+#if defined(CYC_MULTI_IMAGE) && NESRECOMP_ENABLE_MODS && defined(RECOMP_LAUNCHER_HAS_VERIFIED_ROM_CHANGED)
+    gi.verified_rom_changed_cb = nes_mod_runtime_retarget_c;
+#endif
     gi.default_settings = &defaults;
     gi.assist_binding_labels = shortcut_labels;
-    gi.assist_binding_count = count;
+    gi.assist_binding_count = count + CYC_GAME_PLAYERS * CYC_GAME_BUTTONS;
+    /* Older UI revisions have only eight host-action rows. Keep them usable;
+     * settings outside their capacity remain editable through config.ini. */
+    if (gi.assist_binding_count > RECOMP_LAUNCHER_MAX_ASSIST_BINDINGS)
+        gi.assist_binding_count = RECOMP_LAUNCHER_MAX_ASSIST_BINDINGS;
     gi.assist_default_key_bind = default_key;
     gi.assist_default_pad_bind = default_pad;
     if (fds) {
@@ -295,32 +329,49 @@ int cyc_ui_launcher(CycSettings *settings, const char *settings_path, const CycH
         gi.host_persists_paths = 1;
     }
 #if defined(CYC_LAUNCHER_STOCK_SHA256) || defined(CYC_LAUNCHER_ROM_SHA256)
-    /* The images the player may select, hashed the way the launcher hashes
-     * (after an iNES header; FDS images whole): the image this program was
-     * compiled from and - for a program with a built-in patch
-     * (CYC_EMBEDDED_ROM_PATCH, cyc_host.c) - the stock image the host patches
-     * in memory when it loads it. */
+    /* Images this program accepts, hashed the way the launcher hashes (after an
+     * iNES header; FDS images whole). A multi-image build passes a comma
+     * separated list: the image it was compiled from plus the images it
+     * declares compatible through cyc_game_image_accepted(). A program with a
+     * built-in patch (CYC_EMBEDDED_ROM_PATCH, cyc_host.c) also accepts the
+     * stock image the host patches in memory when it loads it. */
     {
-        const char *hexes[2];
-        int n = 0;
-#ifdef CYC_LAUNCHER_STOCK_SHA256
-        hexes[n++] = CYC_LAUNCHER_STOCK_SHA256;
-#endif
+        int count = 0;
 #ifdef CYC_LAUNCHER_ROM_SHA256
-        hexes[n++] = CYC_LAUNCHER_ROM_SHA256;
+        const char *hex = CYC_LAUNCHER_ROM_SHA256;
+#else
+        const char *hex = NULL;
 #endif
-        int good = 0;
-        for (int k = 0; k < n; ++k) {
-            const char *hex = hexes[k];
-            bool ok = strlen(hex) == 64;
+        while (hex && *hex && count < 8) {
+            const size_t len = strcspn(hex, ", ");
+            if (len != 64) break;
+            bool ok = true;
             for (int i = 0; ok && i < 32; ++i) {
                 int hi = hex_nibble(hex[2 * i]), lo = hex_nibble(hex[2 * i + 1]);
                 ok = hi >= 0 && lo >= 0;
-                sha[good][i] = (uint8_t)(hi * 16 + lo);
+                sha[count][i] = (uint8_t)(hi * 16 + lo);
             }
-            if (ok) good++;
+            if (!ok) break;
+            ++count;
+#if NESRECOMP_ENABLE_MODS && !defined(RECOMP_LAUNCHER_HAS_VERIFIED_ROM_CHANGED)
+            if (mods) break;
+#endif
+            hex += 64;
+            while (*hex == ',' || *hex == ' ') ++hex;
         }
-        if (good) { gi.known_sha256 = (const uint8_t (*)[32])sha; gi.num_known_sha256 = (size_t)good; }
+#ifdef CYC_LAUNCHER_STOCK_SHA256
+        {
+            const char *stock = CYC_LAUNCHER_STOCK_SHA256;
+            bool ok = strlen(stock) == 64;
+            for (int i = 0; ok && i < 32; ++i) {
+                int hi = hex_nibble(stock[2 * i]), lo = hex_nibble(stock[2 * i + 1]);
+                ok = hi >= 0 && lo >= 0;
+                sha[count][i] = (uint8_t)(hi * 16 + lo);
+            }
+            if (ok) ++count;
+        }
+#endif
+        if (count > 0) { gi.known_sha256 = (const uint8_t (*)[32])sha; gi.num_known_sha256 = (size_t)count; }
     }
 #endif
 

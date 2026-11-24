@@ -26,6 +26,8 @@ project(nesrecomp_cyc C CXX)
 #   cyc_window_run   the window over its TCP server, hidden, dummy video driver:
 #                    bindings, the Disk action and toast, the controller, the
 #                    menu (with recomp-ui), HLE settings, dev vs production
+#   cyc_replay       the always-on diagnostic replay: a hidden window records
+#                    segments, headless playback matches every frame's hashes
 #   cyc_disk_action_run  the Disk action on the whole machine (cyc_interp):
 #                    swaps, peeks, time-outs, cycling, and the toast never in
 #                    --hash-out / --frame-log / screenshots
@@ -119,7 +121,7 @@ if(SDL2_FOUND)
         add_test(NAME cyc_voxel_${kind}_test COMMAND cyc_voxel_${kind}_test)
     endforeach()
     target_compile_definitions(cyc_voxel_retained_test PRIVATE NESRECOMP_VOXEL_RETAINED_TERRAIN=1)
-    add_executable(cyc_rb_digest_test tests/rb_digest_selftest.c tests/rb_digest_stubs.c cyc_rb_state.c)
+    add_executable(cyc_rb_digest_test tests/rb_digest_selftest.c tests/rb_digest_stubs.c cyc_rb_state.c ../src/netplay/nes_netplay_identity.c)
     target_include_directories(cyc_rb_digest_test PRIVATE ${NESRECOMP_CYC_INCLUDE_DIRS})
     target_link_libraries(cyc_rb_digest_test PRIVATE SDL2::SDL2)
     if(WIN32)
@@ -138,9 +140,13 @@ if(SDL2_FOUND)
     endif()
     nesrecomp_cyc_enable_sdl(cyc_hdpack_probe NO_DEV_UI)
     nesrecomp_cyc_enable_hdpack(cyc_hdpack_probe)
+    set(NESRECOMP_HDPACK_TEST_ARGS "")
+    if(NESRECOMP_PPU_IMPL STREQUAL "FRAME")
+        set(NESRECOMP_HDPACK_TEST_ARGS --native-picture)
+    endif()
     add_test(NAME cyc_hdpack COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/cyc/test_cyc_hdpack.py"
-        --host $<TARGET_FILE:cyc_hdpack_probe> --out "${CMAKE_CURRENT_BINARY_DIR}/hdpack-test")
+        --host $<TARGET_FILE:cyc_hdpack_probe> --out "${CMAKE_CURRENT_BINARY_DIR}/hdpack-test" ${NESRECOMP_HDPACK_TEST_ARGS})
     add_test(NAME cyc_hdpack_window COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/cyc/test_cyc_hdpack_window.py"
         --host $<TARGET_FILE:cyc_hdpack_probe> --out "${CMAKE_CURRENT_BINARY_DIR}/hdpack-window-test")
@@ -172,6 +178,9 @@ if(SDL2_FOUND)
     foreach(t cyc_window cyc_window_dev)
         target_include_directories(${t} PRIVATE ${NESRECOMP_CYC_INCLUDE_DIRS})
         target_link_libraries(${t} PRIVATE ${NESRECOMP_CYC_LIBRARIES})
+        if(WIN32)
+            target_compile_definitions(${t} PRIVATE CYC_HOST_EXTRAS_STRONG=1)
+        endif()
         if(MSVC)
             target_compile_definitions(${t} PRIVATE _CRT_SECURE_NO_WARNINGS)
         endif()
@@ -207,10 +216,76 @@ if(SDL2_FOUND)
                 --window $<TARGET_FILE:cyc_window> --dev-window $<TARGET_FILE:cyc_window_dev> ${window_ui}
                 --out ${CMAKE_CURRENT_BINARY_DIR}/window_run)
     set_tests_properties(cyc_window_run PROPERTIES TIMEOUT 900)
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT APPLE AND NOT MSVC)
+        set(interpolation_sources ${NESRECOMP_CYC_SOURCES})
+        list(REMOVE_ITEM interpolation_sources "${CMAKE_CURRENT_SOURCE_DIR}/cyc_host_extras_none.c")
+        add_executable(cyc_window_interpolation ${interpolation_sources}
+            cyc_native_none.c tests/interpolation_host.c)
+        target_include_directories(cyc_window_interpolation PRIVATE ${NESRECOMP_CYC_INCLUDE_DIRS})
+        target_link_libraries(cyc_window_interpolation PRIVATE ${NESRECOMP_CYC_LIBRARIES})
+        target_link_options(cyc_window_interpolation PRIVATE
+            "-Wl,--wrap=cyc_run_frame" "-Wl,--wrap=cyc_zapper_state")
+        nesrecomp_cyc_enable_sdl(cyc_window_interpolation NO_DEV_UI)
+        add_test(NAME cyc_window_interpolation_run COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/cyc/test_cyc_window.py
+            --window $<TARGET_FILE:cyc_window> --dev-window $<TARGET_FILE:cyc_window_dev>
+            --interpolation-window $<TARGET_FILE:cyc_window_interpolation> --interpolation-only
+            --out ${CMAKE_CURRENT_BINARY_DIR}/window_interpolation)
+        set_tests_properties(cyc_window_interpolation_run PROPERTIES TIMEOUT 120)
+    endif()
+    # The always-on diagnostic replay (cyc_replay.h): a hidden window records,
+    # tools/cyc/replay_diagnostic.py replays headless with exact per-frame hash
+    # equality, across a mid-session state load and segment rollovers; corrupted
+    # input / hashes / program / a half-finished frame are each detected.
+    add_test(NAME cyc_replay
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/cyc/test_cyc_replay.py
+                --window $<TARGET_FILE:cyc_window> --out ${CMAKE_CURRENT_BINARY_DIR}/replay_test)
+    set_tests_properties(cyc_replay PROPERTIES TIMEOUT 900)
+    if(NESRECOMP_RECOMP_UI)
+        # The same window built the way a title with mods is (MODS GAME_ID): the
+        # framework's "Replay capture" package is staged beside it and the replay
+        # recorder follows the Mods selection (cyc_replay.h Control). The test
+        # image is the synthetic program of test_cyc_replay.py; its payload CRC32
+        # is the mod target.
+        execute_process(COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/cyc/test_cyc_replay.py
+            --rom-crc32 OUTPUT_VARIABLE replay_mod_crc OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE replay_mod_rc)
+        if(NOT replay_mod_rc EQUAL 0)
+            message(FATAL_ERROR "test_cyc_replay.py --rom-crc32 failed")
+        endif()
+        add_executable(cyc_window_mods ${NESRECOMP_CYC_SOURCES} cyc_native_none.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/../src/mod_runtime.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/crc32.c)
+        target_include_directories(cyc_window_mods PRIVATE ${NESRECOMP_CYC_INCLUDE_DIRS}
+            ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+        target_link_libraries(cyc_window_mods PRIVATE ${NESRECOMP_CYC_LIBRARIES})
+        target_compile_features(cyc_window_mods PRIVATE cxx_std_17)
+        if(WIN32)
+            target_compile_definitions(cyc_window_mods PRIVATE CYC_HOST_EXTRAS_STRONG=1)
+        endif()
+        target_compile_definitions(cyc_window_mods PRIVATE NESRECOMP_ENABLE_MODS=1 "CYC_MOD_GAME_ID=\"cyc-replay-test\""
+            "CYC_MOD_ROM_CRC32=\"${replay_mod_crc}\"")
+        if(MSVC)
+            target_compile_definitions(cyc_window_mods PRIVATE _CRT_SECURE_NO_WARNINGS)
+        endif()
+        nesrecomp_cyc_enable_sdl(cyc_window_mods NO_DEV_UI)
+        set(RECOMP_UI_ENABLE_MODS ON)
+        nesrecomp_cyc_enable_recomp_ui(cyc_window_mods)
+        unset(RECOMP_UI_ENABLE_MODS)
+        nesrecomp_cyc_stage_replay_package(cyc_window_mods "cyc-replay-test" "${replay_mod_crc}")
+        add_test(NAME cyc_replay_mods
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/cyc/test_cyc_replay.py
+                    --window $<TARGET_FILE:cyc_window> --window-mods $<TARGET_FILE:cyc_window_mods>
+                    --only mods --out ${CMAKE_CURRENT_BINARY_DIR}/replay_mods_test)
+        set_tests_properties(cyc_replay_mods PROPERTIES TIMEOUT 900)
+    endif()
     add_test(NAME cyc_cart_saves
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/cyc/test_cyc_cart_saves.py
                 --exe $<TARGET_FILE:cyc_window> --out ${CMAKE_CURRENT_BINARY_DIR}/cart_saves)
-    set_tests_properties(cyc_cart_saves PROPERTIES TIMEOUT 120)
+    if(UNIX AND NOT APPLE)
+        add_test(NAME cyc_cart_saves_appimage
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/cyc/test_cyc_cart_saves.py
+                    --exe $<TARGET_FILE:cyc_window> --out ${CMAKE_CURRENT_BINARY_DIR}/cart_saves_appimage
+                    --appimage)
+    endif()
 else()
     message(STATUS "SDL2 not found: cyc_input_test and cyc_window are not built")
 endif()
@@ -257,6 +332,13 @@ if(MSVC)
     target_compile_definitions(cyc_video_test PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
 add_test(NAME cyc_video_test COMMAND cyc_video_test)
+# QA pokes and holds (cyc_cheat.h) against a flat RAM stand-in.
+add_executable(cyc_cheat_test cheat_test.c cyc_cheat.c)
+target_include_directories(cyc_cheat_test PRIVATE ${NESRECOMP_CYC_INCLUDE_DIRS})
+if(MSVC)
+    target_compile_definitions(cyc_cheat_test PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+add_test(NAME cyc_cheat_test COMMAND cyc_cheat_test)
 
 # The light gun: connector bits, beam timing, sensor decay, offscreen aim,
 # and save/snapshot restoration, including refusal of a damaged sensor state.
@@ -365,6 +447,14 @@ add_test(NAME cyc_rom_read_override
         ${NESRECOMP_NESTED_BUILD_ARGS})
 set_tests_properties(cyc_rom_read_override PROPERTIES TIMEOUT 300)
 
+# Instructions that run past the end of a 4KB slot: compiled natively, under a
+# run-time guard on the next slot's bank where the board does not wire it.
+add_test(NAME cyc_crossslot_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/cyc/test_cyc_crossslot.py
+        --recompiler $<TARGET_FILE:NESRecomp> --out ${CMAKE_CURRENT_BINARY_DIR}/crossslot
+        ${NESRECOMP_NESTED_BUILD_ARGS})
+set_tests_properties(cyc_crossslot_test PROPERTIES TIMEOUT 600)
+
 add_test(NAME cyc_data_mods
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/cyc/test_cyc_data_mods.py
         --recompiler $<TARGET_FILE:NESRecomp> --out ${CMAKE_CURRENT_BINARY_DIR}/data-mods
@@ -462,6 +552,7 @@ add_library(cyc_ppu_span_runtime OBJECT cpu6502.c cpu6502_interp.c hw_machine.c
     ${CYC_TEST_BOARD_SOURCES} hw_palette.c cyc_trace.c cyc_ring.c
     ${NESRECOMP_CYC_SCHEDULER_SOURCES} cyc_native_none.c)
 target_include_directories(cyc_ppu_span_runtime PRIVATE ${NESRECOMP_CYC_INCLUDE_DIRS})
+if(NOT NESRECOMP_PPU_IMPL STREQUAL "FRAME")
 foreach(kind candidate reference)
     add_executable(cyc_ppu_span_${kind} tests/ppu_span_probe.c hw_ppu.c hw_apu.c
         $<TARGET_OBJECTS:cyc_ppu_span_runtime>)
@@ -479,6 +570,30 @@ add_test(NAME cyc_ppu_spans COMMAND ${Python3_EXECUTABLE}
     --candidate $<TARGET_FILE:cyc_ppu_span_candidate>)
 set_tests_properties(cyc_ppu_spans PROPERTIES TIMEOUT 180)
 
+# Compare the phase-specialized PAL scheduler against its universal tick loop,
+# with the SAME PPU/APU implementation on both sides. The stimulus includes
+# all PAL divider phases, split register cycles, DMA, IRQ/NMI and state replay.
+add_library(cyc_pal_clock_runtime OBJECT cpu6502.c cpu6502_interp.c
+    ${CYC_TEST_BOARD_SOURCES} hw_palette.c cyc_trace.c cyc_ring.c
+    ${NESRECOMP_CYC_SCHEDULER_SOURCES} cyc_native_none.c)
+target_include_directories(cyc_pal_clock_runtime PRIVATE ${NESRECOMP_CYC_INCLUDE_DIRS})
+foreach(kind candidate reference)
+    add_executable(cyc_pal_clock_${kind} tests/ppu_span_probe.c hw_machine.c hw_ppu.c hw_apu.c
+        $<TARGET_OBJECTS:cyc_pal_clock_runtime>)
+    target_include_directories(cyc_pal_clock_${kind} PRIVATE ${NESRECOMP_CYC_INCLUDE_DIRS})
+    target_link_libraries(cyc_pal_clock_${kind} PRIVATE ${NESRECOMP_CYC_LIBRARIES})
+    if(MSVC)
+        target_compile_definitions(cyc_pal_clock_${kind} PRIVATE _CRT_SECURE_NO_WARNINGS)
+    endif()
+endforeach()
+target_compile_definitions(cyc_pal_clock_reference PRIVATE NESRECOMP_PAL_CLOCK_REFERENCE=1)
+add_test(NAME cyc_pal_clock COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/cyc/test_ppu_spans.py
+    --reference $<TARGET_FILE:cyc_pal_clock_reference>
+    --candidate $<TARGET_FILE:cyc_pal_clock_candidate>)
+
+endif()
+
 add_executable(cyc_native_interval_probe tests/native_interval_probe.c hw_ppu.c hw_apu.c
     $<TARGET_OBJECTS:cyc_ppu_span_runtime>)
 target_include_directories(cyc_native_interval_probe PRIVATE ${NESRECOMP_CYC_INCLUDE_DIRS})
@@ -491,6 +606,21 @@ add_test(NAME cyc_native_intervals COMMAND ${Python3_EXECUTABLE}
     --probe $<TARGET_FILE:cyc_native_interval_probe>)
 set_tests_properties(cyc_native_intervals PROPERTIES TIMEOUT 180)
 
+add_executable(cyc_masked_irq_probe tests/masked_irq_probe.c hw_ppu.c hw_apu.c
+    $<TARGET_OBJECTS:cyc_ppu_span_runtime>)
+target_include_directories(cyc_masked_irq_probe PRIVATE ${NESRECOMP_CYC_INCLUDE_DIRS})
+target_link_libraries(cyc_masked_irq_probe PRIVATE ${NESRECOMP_CYC_LIBRARIES})
+add_test(NAME cyc_masked_irq COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/cyc/test_masked_irq.py
+    --probe $<TARGET_FILE:cyc_masked_irq_probe>)
+
+if(NESRECOMP_PPU_IMPL STREQUAL "FRAME")
+    add_executable(cyc_frame_ppu_state_test tests/frame_ppu_state_test.c hw_ppu.c hw_apu.c
+        $<TARGET_OBJECTS:cyc_ppu_span_runtime>)
+    target_include_directories(cyc_frame_ppu_state_test PRIVATE ${NESRECOMP_CYC_INCLUDE_DIRS})
+    target_link_libraries(cyc_frame_ppu_state_test PRIVATE ${NESRECOMP_CYC_LIBRARIES})
+    add_test(NAME cyc_frame_ppu_state COMMAND cyc_frame_ppu_state_test)
+else()
 add_executable(cyc_raster_interval_probe tests/raster_interval_probe.c hw_ppu.c hw_apu.c
     $<TARGET_OBJECTS:cyc_ppu_span_runtime>)
 target_include_directories(cyc_raster_interval_probe PRIVATE ${NESRECOMP_CYC_INCLUDE_DIRS})
@@ -503,6 +633,8 @@ add_test(NAME cyc_raster_intervals COMMAND ${Python3_EXECUTABLE}
     --probe $<TARGET_FILE:cyc_raster_interval_probe>
     --out ${CMAKE_CURRENT_BINARY_DIR}/raster_interval_results)
 set_tests_properties(cyc_raster_intervals PROPERTIES TIMEOUT 600)
+
+endif()
 
 add_executable(cyc_isolated_native_probe tests/isolated_native_probe.c cpu6502.c cpu6502_interp.c
     hw_machine.c ${CYC_TEST_BOARD_SOURCES} hw_ppu.c hw_apu.c hw_palette.c cyc_trace.c cyc_ring.c
@@ -518,6 +650,8 @@ add_test(NAME cyc_isolated_native COMMAND ${Python3_EXECUTABLE}
     --probe $<TARGET_FILE:cyc_isolated_native_probe>
     --out ${CMAKE_CURRENT_BINARY_DIR}/isolated_native_results)
 set_tests_properties(cyc_isolated_native PROPERTIES TIMEOUT 600)
+add_test(NAME cyc_apu_output_states COMMAND cyc_isolated_native_probe --audio-state)
+set_tests_properties(cyc_apu_output_states PROPERTIES TIMEOUT 60)
 
 get_target_property(ISOLATION_PROBE_SOURCES cyc_isolated_native_probe SOURCES)
 add_executable(cyc_isolation_storage_reference_probe ${ISOLATION_PROBE_SOURCES})
@@ -559,13 +693,19 @@ if(MSVC)
 endif()
 add_test(NAME cyc_ram_policy_test COMMAND cyc_ram_policy_test)
 
+# Low-level generated-ROM probes retain the independent reference provider.
+set(NESRECOMP_PPU_REFERENCE_TEST_IMPL "${NESRECOMP_PPU_IMPL}")
+if(NESRECOMP_PPU_IMPL STREQUAL "FRAME")
+    set(NESRECOMP_PPU_REFERENCE_TEST_IMPL "LLE")
+endif()
+
 # Declared SNROM copies: byte-validated native SRAM, stable read gates, every
 # alignment, public code writes/commits and current-build snapshot replay.
 add_test(NAME cyc_cart_ramviews_test
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/cyc/test_cyc_cart_ramviews.py
             --recompiler $<TARGET_FILE:NESRecomp>
             --out ${CMAKE_CURRENT_BINARY_DIR}/cart_ramviews_test
-            --ppu ${NESRECOMP_PPU_IMPL} ${NESRECOMP_NESTED_BUILD_ARGS})
+            --ppu ${NESRECOMP_PPU_REFERENCE_TEST_IMPL} ${NESRECOMP_NESTED_BUILD_ARGS})
 set_tests_properties(cyc_cart_ramviews_test PROPERTIES TIMEOUT 900)
 
 # Optional atomic-PRG admission: fresh metadata, changed instructions, folded
@@ -574,7 +714,7 @@ add_test(NAME cyc_prg_guards_test
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/cyc/test_cyc_prg_guards.py
             --recompiler $<TARGET_FILE:NESRecomp>
             --out ${CMAKE_CURRENT_BINARY_DIR}/prg_guards_test
-            --ppu ${NESRECOMP_PPU_IMPL} ${NESRECOMP_NESTED_BUILD_ARGS})
+            --ppu ${NESRECOMP_PPU_REFERENCE_TEST_IMPL} ${NESRECOMP_NESTED_BUILD_ARGS})
 set_tests_properties(cyc_prg_guards_test PROPERTIES TIMEOUT 900)
 
 if(TARGET SDL2::SDL2)
@@ -587,4 +727,51 @@ if(TARGET SDL2::SDL2)
     target_link_libraries(cyc_hdpack_gpu_test PRIVATE SDL2::SDL2 ${NESRECOMP_CYC_LIBRARIES})
     add_test(NAME cyc_hdpack_gpu COMMAND cyc_hdpack_gpu_test)
     set_tests_properties(cyc_hdpack_gpu PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+endif()
+
+if(TARGET SDL2::SDL2)
+    add_executable(cyc_voxel_profile_test tests/voxel_profile_test.c)
+    target_include_directories(cyc_voxel_profile_test PRIVATE ${NESRECOMP_CYC_INCLUDE_DIRS}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+    target_compile_definitions(cyc_voxel_profile_test PRIVATE NESRECOMP_CYCLE_PRESENTATION SDL_MAIN_HANDLED)
+    target_link_libraries(cyc_voxel_profile_test PRIVATE SDL2::SDL2)
+    if(MSVC)
+        target_compile_options(cyc_voxel_profile_test PRIVATE /Gy /Gw)
+        target_link_options(cyc_voxel_profile_test PRIVATE /OPT:REF)
+    else()
+        target_compile_options(cyc_voxel_profile_test PRIVATE -ffunction-sections -fdata-sections)
+        if(APPLE)
+            target_link_options(cyc_voxel_profile_test PRIVATE -Wl,-dead_strip)
+        else()
+            target_link_options(cyc_voxel_profile_test PRIVATE -Wl,--gc-sections)
+        endif()
+    endif()
+    add_test(NAME cyc_voxel_profile_test COMMAND cyc_voxel_profile_test)
+endif()
+
+if(TARGET recomp_net AND TARGET SDL2::SDL2)
+        set(overlay_sources ${NESRECOMP_CYC_SOURCES})
+        list(FILTER overlay_sources EXCLUDE REGEX "cyc_host_extras_none\\.c$")
+        add_executable(cyc_window_overlay ${overlay_sources} cyc_native_none.c tests/ui_overlay_extras.cpp)
+        target_include_directories(cyc_window_overlay PRIVATE ${NESRECOMP_CYC_INCLUDE_DIRS})
+        target_link_libraries(cyc_window_overlay PRIVATE ${NESRECOMP_CYC_LIBRARIES})
+        target_compile_features(cyc_window_overlay PRIVATE cxx_std_17)
+        nesrecomp_cyc_enable_sdl(cyc_window_overlay NO_DEV_UI)
+        nesrecomp_cyc_enable_recomp_ui(cyc_window_overlay)
+        add_test(NAME cyc_window_overlay COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/cyc/test_cyc_overlay.py
+            --window $<TARGET_FILE:cyc_window_overlay> --out ${CMAKE_CURRENT_BINARY_DIR}/overlay_run)
+        set_tests_properties(cyc_window_overlay PROPERTIES TIMEOUT 120)
+endif()
+
+if(TARGET SDL2::SDL2)
+    add_executable(cyc_chat_online_test tests/chat_online_test.c)
+    target_compile_definitions(cyc_chat_online_test PRIVATE NESRECOMP_NET=1 SDL_MAIN_HANDLED)
+    target_include_directories(cyc_chat_online_test PRIVATE ${NESRECOMP_CYC_INCLUDE_DIRS}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/netplay ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+    target_link_libraries(cyc_chat_online_test PRIVATE SDL2::SDL2 ${NESRECOMP_CYC_LIBRARIES})
+    if(WIN32)
+        target_link_libraries(cyc_chat_online_test PRIVATE ws2_32)
+    endif()
+    add_test(NAME cyc_chat_online COMMAND cyc_chat_online_test)
 endif()

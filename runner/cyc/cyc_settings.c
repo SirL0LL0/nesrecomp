@@ -19,11 +19,17 @@ void cyc_settings_default(CycSettings *s)
     s->fullscreen = 0;
     s->integer_scale = 1;
     s->linear_filter = 0;
-    s->vsync = 0;
+    s->vsync = 1;
     s->audio_enabled = 1;
+    s->audio_synthesis = 0;
     s->volume = 100;
     s->skip_launcher = 0;
-    s->rewind_enabled = 1;
+    /* A game may start with rewind off (its snapshot slows the next frame,
+     * which in-between pictures notice): -DNESRECOMP_REWIND_DEFAULT=0. */
+#ifndef NESRECOMP_REWIND_DEFAULT
+#define NESRECOMP_REWIND_DEFAULT 1
+#endif
+    s->rewind_enabled = NESRECOMP_REWIND_DEFAULT;
     s->rewind_depth = 100;
     s->rewind_interval = 4;
     s->view_mode = 0;
@@ -36,6 +42,18 @@ void cyc_settings_default(CycSettings *s)
     cyc_bindings_default(&s->bind);
 }
 
+void cyc_settings_profile(CycSettings *s, const CycInputProfile *profile) {
+    if (!profile || !profile->id || !strcmp(s->input_profile, profile->id)) return;
+    CycBindings stock, desired;
+    cyc_bindings_default(&stock); desired = stock;
+    cyc_bindings_profile(&desired, profile);
+    /* Migrate factory shortcut assignments once. Customized values survive. */
+    for (int i = 0; i < CYC_SC_COUNT; i++)
+        if (profile->shortcut_pad[i] && s->bind.shortcut[i].pad == stock.shortcut[i].pad)
+            s->bind.shortcut[i].pad = desired.shortcut[i].pad;
+    snprintf(s->input_profile, sizeof s->input_profile, "%s", profile->id);
+}
+
 const char *cyc_settings_default_path(void)
 {
     static char path[1024];
@@ -44,8 +62,15 @@ const char *cyc_settings_default_path(void)
     DWORD n = GetModuleFileNameA(NULL, dir, sizeof(dir));
     if (n == 0 || n >= sizeof(dir)) strcpy(dir, ".");
 #else
-    ssize_t n = readlink("/proc/self/exe", dir, sizeof(dir) - 1);
-    if (n > 0) dir[n] = 0; else strcpy(dir, ".");
+    /* The executable lives inside a read-only mount when launched through
+     * AppImage. Keep settings and related user files beside the outer image. */
+    const char *image = getenv("APPIMAGE");
+    if (image && image[0] == '/' && strlen(image) < sizeof(dir)) {
+        snprintf(dir, sizeof(dir), "%s", image);
+    } else {
+        ssize_t n = readlink("/proc/self/exe", dir, sizeof(dir) - 1);
+        if (n > 0) dir[n] = 0; else strcpy(dir, ".");
+    }
 #endif
     char *cut = strrchr(dir, '/'), *bcut = strrchr(dir, '\\');
     if (bcut > cut) cut = bcut;
@@ -153,6 +178,11 @@ bool cyc_settings_load(CycSettings *s, const char *path, FILE *log, const CycSet
         case SEC_AUDIO:
             if (eq_ci(key, "Volume")) bad = !parse_int(val, &v) || (s->volume = clampi(v, 0, 100), 0);
             else if (eq_ci(key, "Enabled")) bad = !parse_int(val, &v) || (s->audio_enabled = v != 0, 0);
+            else if (eq_ci(key, "Synthesis")) {
+                if (eq_ci(val, "legacy")) s->audio_synthesis = 0;
+                else if (eq_ci(val, "band-limited")) s->audio_synthesis = 1;
+                else bad = true;
+            }
             break;
         case SEC_LAUNCHER:
             if (eq_ci(key, "SkipLauncher")) bad = !parse_int(val, &v) || (s->skip_launcher = v != 0, 0);
@@ -166,6 +196,7 @@ bool cyc_settings_load(CycSettings *s, const char *path, FILE *log, const CycSet
             else if (eq_ci(key,"Interval")) bad = !parse_int(val,&v) || (s->rewind_interval = clampi(v,1,60), 0);
             break;
         case SEC_INPUT:
+            if (eq_ci(key, "GameProfile")) snprintf(s->input_profile, sizeof s->input_profile, "%s", val);
             if (!strncmp(key, "Player", 6) && key[6] >= '1' && key[6] < '1' + CYC_INPUT_PLAYERS) {
                 int p = key[6] - '1';
                 const char *what = key + 7;
@@ -208,6 +239,8 @@ bool cyc_settings_load(CycSettings *s, const char *path, FILE *log, const CycSet
             if (player >= 0) {
                 for (int i = 0; i < CYC_INPUT_BUTTONS; ++i)
                     if (eq_ci(key, cyc_button_key(i))) target = &s->bind.button[player][i];
+                for (int i = 0; i < CYC_GAME_BUTTONS; ++i)
+                    if (eq_ci(key, cyc_game_button_key(i))) target = &s->bind.game_button[player][i];
             } else {
                 for (int i = 0; i < CYC_SC_COUNT; ++i)
                     if (eq_ci(key, cyc_shortcut_key(i))) target = &s->bind.shortcut[i];
@@ -240,8 +273,10 @@ bool cyc_settings_save(const CycSettings *s, const char *path, const CycSettings
 #ifdef NESRECOMP_CYCLE_HDPACK
     fprintf(f, "HDResolution = %d\n", s->hd_resolution);
 #endif
-    fprintf(f, "[Audio]\nEnabled = %d\nVolume = %d\n", s->audio_enabled, s->volume);
+    fprintf(f, "[Audio]\nEnabled = %d\nVolume = %d\nSynthesis = %s\n", s->audio_enabled, s->volume,
+            s->audio_synthesis == 1 ? "band-limited" : "legacy");
     fprintf(f, "[Input]\n");
+    if (s->input_profile[0]) fprintf(f, "GameProfile = %s\n", s->input_profile);
     for (int p = 0; p < CYC_INPUT_PLAYERS; ++p)
         fprintf(f, "Player%dSource = %d\nPlayer%dDevice = %s\nPlayer%dDeadzone = %d\n", p + 1, s->bind.source[p], p + 1,
                 s->bind.device[p], p + 1, s->bind.deadzone[p]);
@@ -265,10 +300,18 @@ bool cyc_settings_save(const CycSettings *s, const char *path, const CycSettings
             cyc_key_text(s->bind.button[p][i].key, text, sizeof(text));
             fprintf(f, "%s = %s\n", cyc_button_key(i), text);
         }
+        for (int i = 0; i < CYC_GAME_BUTTONS; ++i) {
+            cyc_key_text(s->bind.game_button[p][i].key, text, sizeof(text));
+            fprintf(f, "%s = %s\n", cyc_game_button_key(i), text);
+        }
         fprintf(f, "[Gamepad.Player%d]\n", p + 1);
         for (int i = 0; i < CYC_INPUT_BUTTONS; ++i) {
             cyc_pad_text(s->bind.button[p][i].pad, text, sizeof(text));
             fprintf(f, "%s = %s\n", cyc_button_key(i), text);
+        }
+        for (int i = 0; i < CYC_GAME_BUTTONS; ++i) {
+            cyc_pad_text(s->bind.game_button[p][i].pad, text, sizeof(text));
+            fprintf(f, "%s = %s\n", cyc_game_button_key(i), text);
         }
     }
     fprintf(f, "[Keyboard.Shortcuts]\n");

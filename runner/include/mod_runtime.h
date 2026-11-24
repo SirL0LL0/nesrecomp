@@ -61,10 +61,16 @@ int nes_mod_runtime_initialize_c(const char* root,
                                  const char* game_id,
                                  const char* rom_crc32);
 int nes_mod_runtime_commit_c(const char* rom_path);
+/* Multi-image builds: point the catalog's target identity at the image that is
+ * actually loaded, so its [[target]] lists decide which images a package
+ * serves. Call before commit; a no-op when the identity already matches. */
+int nes_mod_runtime_retarget_c(const char* rom_path);
 /* Netplay: commit NO mods without touching the persisted offline selection. */
 int nes_mod_runtime_commit_netplay_c(const char* rom_path);
 /* 1 when a feature is enabled in the player's offline SELECTION. */
 int nes_mod_feature_selected(const char* package_id, const char* feature_id);
+/* 1 when the catalog carries this feature (installed and loaded), enabled or not. */
+int nes_mod_feature_present(const char* package_id, const char* feature_id);
 void nes_mod_runtime_activate_plugins_c(void);
 const struct RecompLauncherCModProvider*
 nes_mod_runtime_launcher_provider_c(void);
@@ -135,6 +141,13 @@ int nes_mod_option_value(const char* package_id,
  * This exposes a path only. Plugins open the owner-supplied file themselves;
  * the mod runtime never supplies ROM bytes.
  */
+/* Trusted title adapters may inspect a manifest-verified local source during
+ * netplay setup without activating a mod plan. This force-verifies the current
+ * selection; adapters seal content hashes and retain their own immutable data
+ * before admission. No paths or source bytes belong in the session wire image. */
+const char* nes_mod_netplay_external_rom_path(const char* package_id,
+                                              const char* feature_id,
+                                              const char* resource_id);
 const char* nes_mod_external_rom_path(const char* package_id,
                                       const char* feature_id,
                                       const char* resource_id);

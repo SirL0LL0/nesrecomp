@@ -27,6 +27,9 @@
 #define TAG(a, b, c, d) ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
 #define MOD_ID_BYTES  64u
 
+/* Loads completed, for the diagnostic replay (cyc_replay.h) to notice a replaced machine. */
+uint32_t cyc_state_load_count;
+
 static CycStateHost s_state_host;
 void cyc_state_set_host(const CycStateHost *host) { if (host) s_state_host = *host; else memset(&s_state_host, 0, sizeof(s_state_host)); }
 
@@ -38,7 +41,10 @@ static uint32_t layout_signature(void)
     apu_state_ptr(&apu_size);
     fds_hle_state_ptr(&hle_size);
     const uint64_t sizes[] = { sizeof(Cpu6502), sizeof(HwMachine), sizeof(HwCart), sizeof(HwPpu), apu_size,
-                               hle_size, sizeof(CycLine), cyc_native_ram_view_count
+                               hle_size, sizeof(CycLine), cyc_native_ram_view_count, apu_output_save(NULL, 0)
+#if NESRECOMP_PPU_FRAME
+                               , 0x4652414d45000007ull /* native picture schema */
+#endif
 #if NESRECOMP_PPU_HLE
                                , 0x505055484c450001ull /* packed PPU schema, HLE only */
 #endif
@@ -134,6 +140,12 @@ bool cyc_state_save(uint8_t **out, size_t *len, char *err, size_t err_len)
     size_t apu_size;
     void *apu = apu_state_ptr(&apu_size);
     chunk(&b, TAG('A', 'P', 'U', ' '), apu, apu_size);
+    size_t output_size = apu_output_save(NULL, 0);
+    void *output = malloc(output_size);
+    if (!output) { free(b.p); set_err(err, err_len, "out of memory"); return false; }
+    apu_output_save(output, output_size);
+    chunk(&b, TAG('A', 'O', 'U', 'T'), output, output_size);
+    free(output);
     /* The comparison trace's running hash and cycle number (cyc_trace.h), so
      * a loaded run's --hash-out continues the saved run's lines exactly. */
     uint8_t trace[12];
@@ -243,7 +255,7 @@ bool cyc_state_load(const uint8_t *data, size_t len, char *err, size_t err_len)
     void *apu = apu_state_ptr(&apu_size);
     void *hle = fds_hle_state_ptr(&hle_size);
     const Chunk *ccpu = NULL, *chw = NULL, *ccart = NULL, *cchr = NULL, *cppu = NULL, *cpi = NULL, *cpl = NULL,
-                *cpb = NULL, *capu = NULL, *cmed = NULL, *chle = NULL, *chost = NULL, *ctrace = NULL, *ctime = NULL, *czapper = NULL, *cregion = NULL;
+                *cpb = NULL, *capu = NULL, *caudio = NULL, *cmed = NULL, *chle = NULL, *chost = NULL, *ctrace = NULL, *ctime = NULL, *czapper = NULL, *cregion = NULL;
     HwExtraTiming timing = {0};
     HwRegionTiming region = {0};
     HwZapper zapper = {0};
@@ -258,6 +270,7 @@ bool cyc_state_load(const uint8_t *data, size_t len, char *err, size_t err_len)
         cpl = find(c, n, TAG('P', 'I', 'C', 'L'));
         cpb = find(c, n, TAG('P', 'I', 'C', 'B'));
         capu = find(c, n, TAG('A', 'P', 'U', ' '));
+        caudio = find(c, n, TAG('A', 'O', 'U', 'T'));
         cmed = find(c, n, TAG('F', 'D', 'S', 'M'));
         chle = find(c, n, TAG('F', 'D', 'S', 'H'));
         chost = find(c, n, TAG('H', 'O', 'S', 'T'));
@@ -268,6 +281,7 @@ bool cyc_state_load(const uint8_t *data, size_t len, char *err, size_t err_len)
         ok = sized(ccpu, sizeof(cpu)) && sized(chw, sizeof(hw)) && sized(ccart, sizeof(HwCart)) &&
              sized(cppu, sizeof(ppu)) && sized(cpi, sizeof(hw_frame_index)) && sized(cpl, sizeof(hw_frame_lines)) &&
              sized(cpb, sizeof(hw_frame_bg)) && sized(capu, apu_size) && sized(ctrace, 12) &&
+             caudio && apu_output_load(caudio->data, caudio->len, false) &&
              (hw_cart.chr_ram_len ? sized(cchr, hw_cart.chr_ram_len) : !cchr);
         if (!ok) set_err(err, err_len, "save state sections do not match this machine");
         if (ok) {
@@ -348,8 +362,10 @@ bool cyc_state_load(const uint8_t *data, size_t len, char *err, size_t err_len)
 
     /* Apply: the machine, then the host, then the mods (which see the loaded
      * machine). */
+    hr_clock_cut();
     hw_native_interval.pending = hw_native_interval.credit = 0;
     hw_native_interval.enabled = false;
+    hw_native_interval.irq_mask = NULL;
     memcpy(&cpu, ccpu->data, sizeof(cpu));
     memcpy(&hw, chw->data, sizeof(hw));
     hw_extra_timing = timing;
@@ -365,6 +381,7 @@ bool cyc_state_load(const uint8_t *data, size_t len, char *err, size_t err_len)
     memcpy(hw_frame_lines, cpl->data, sizeof(hw_frame_lines));
     memcpy(hw_frame_bg, cpb->data, sizeof(hw_frame_bg));
     memcpy(apu, capu->data, apu_size);
+    apu_output_load(caudio->data, caudio->len, true);
     memcpy(&cyc_trace_hash, ctrace->data, 8);
     memcpy(&cyc_trace_cycle, ctrace->data + 8, 4);
     if (cyc_is_fds()) {
@@ -375,6 +392,7 @@ bool cyc_state_load(const uint8_t *data, size_t len, char *err, size_t err_len)
         memcpy(hle, &cfg, sizeof(cfg));
     }
     ppu_state_reloaded();
+    hr_clock_resume();
     hw_cart_sound_reloaded();
     cyc_ramview_revalidate();
     hw_frame_done = hw_observe_hit = hw_frame_end_hit = false;
@@ -399,6 +417,7 @@ bool cyc_state_load(const uint8_t *data, size_t len, char *err, size_t err_len)
             fprintf(stderr, "[cyc state] mod '%s' did not take its state\n", id);
     }
     cyc_ring_push_len(CYC_EV_STATE, CYC_STATE_EV_LOAD, cyc_ring_frame, (uint32_t)len);
+    ++cyc_state_load_count;
     free(c);
     return true;
 }
@@ -453,8 +472,8 @@ struct CycSnapshot {
     HwZapper zapper;
     HwRegionTiming region;
     HwCart   *cart;
-    uint8_t  *chr, *apu, *media, *hle, *sound, *views;
-    size_t    chr_len, apu_len, media_len, hle_len, sound_len, views_len;
+    uint8_t  *chr, *apu, *audio, *media, *hle, *sound, *views;
+    size_t    chr_len, apu_len, audio_len, media_len, hle_len, sound_len, views_len;
     size_t    wram_copy_len;
     HwPpu     ppu;
     CycRamViewStats view_stats;
@@ -475,6 +494,8 @@ CycSnapshot *cyc_snapshot_new(void)
     s->chr = (uint8_t *)malloc(s->chr_len ? s->chr_len : 1);
     s->apu_len = apu_len;
     s->apu = (uint8_t *)malloc(apu_len);
+    s->audio_len = apu_output_save(NULL, 0);
+    s->audio = (uint8_t *)malloc(s->audio_len);
     s->media_len = fds_media_snapshot_size();
     s->media = (uint8_t *)malloc(s->media_len);
     s->hle_len = hle_len;
@@ -483,7 +504,7 @@ CycSnapshot *cyc_snapshot_new(void)
     s->sound = (uint8_t *)malloc(s->sound_len ? s->sound_len : 1);
     s->views_len = cyc_ramview_validity_size();
     s->views = (uint8_t *)malloc(s->views_len ? s->views_len : 1);
-    if (!s->cart || !s->chr || !s->apu || !s->media || !s->hle || !s->sound || !s->views) {
+    if (!s->cart || !s->chr || !s->apu || !s->audio || !s->media || !s->hle || !s->sound || !s->views) {
         cyc_snapshot_free(s);
         return NULL;
     }
@@ -493,7 +514,7 @@ CycSnapshot *cyc_snapshot_new(void)
 void cyc_snapshot_free(CycSnapshot *s)
 {
     if (!s) return;
-    free(s->cart); free(s->chr); free(s->apu); free(s->media); free(s->hle); free(s->sound); free(s->views);
+    free(s->cart); free(s->chr); free(s->apu); free(s->audio); free(s->media); free(s->hle); free(s->sound); free(s->views);
     free(s);
 }
 
@@ -530,6 +551,7 @@ static void snapshot_take(CycSnapshot *s, bool isolated)
     if (s->chr_len) memcpy(s->chr, hw_cart.chr + hw_cart.chr_ram_base, s->chr_len);
     s->ppu = ppu;
     memcpy(s->apu, apu_state_ptr(&n), s->apu_len);
+    apu_output_save(s->audio, s->audio_len);
     fds_media_snapshot(s->media);
     memcpy(s->hle, fds_hle_state_ptr(&n), s->hle_len);
     if (s->sound_len) hw_cart_sound_snapshot(s->sound);
@@ -558,10 +580,12 @@ const uint8_t *cyc_snapshot_cart_ram(const CycSnapshot *s, size_t *len)
 
 void cyc_snapshot_restore(const CycSnapshot *s)
 {
+    hr_clock_cut();
     /* Restoring discards the current execution, including any uncommitted
      * device work. Do not publish pixels/audio from the discarded future. */
     hw_native_interval.pending = hw_native_interval.credit = 0;
     hw_native_interval.enabled = false;
+    hw_native_interval.irq_mask = NULL;
     size_t n;
     cpu = s->cpu;
     hw = s->hw;
@@ -572,6 +596,7 @@ void cyc_snapshot_restore(const CycSnapshot *s)
     if (s->chr_len) memcpy(hw_cart.chr + hw_cart.chr_ram_base, s->chr, s->chr_len);
     ppu = s->ppu;
     memcpy(apu_state_ptr(&n), s->apu, s->apu_len);
+    apu_output_load(s->audio, s->audio_len, true);
     fds_media_restore(s->media);
     memcpy(fds_hle_state_ptr(&n), s->hle, s->hle_len);
     if (s->sound_len) hw_cart_sound_restore(s->sound);
@@ -583,4 +608,5 @@ void cyc_snapshot_restore(const CycSnapshot *s)
     hw_frame_end_hit = s->frame_end_hit;
     hw_dma_stalls = s->dma_stalls;
     ppu_state_reloaded();
+    hr_clock_resume();
 }

@@ -3,6 +3,7 @@
  * the window exists and the one apply point, and where a compositor placed the
  * native picture (cyc_render.h) (CTest cyc_video_test). */
 #include "cyc_video.h"
+#include "cyc_window_geometry.h"
 #include "cyc_render.h"
 #include "cyc_ring.h"
 
@@ -22,6 +23,18 @@ static int anchored(uint32_t *out, int width, int height, int native_x0, const u
     return s_paint;
 }
 
+/* A stock-width compositor: paints one marked pixel; records what it was given */
+static int s_stock_calls, s_stock_paint, s_stock_args_ok, s_stock_native_x0;
+static int stock(uint32_t *out, int width, int height, int native_x0, const uint32_t *native, void *user)
+{
+    (void)user;
+    s_stock_calls++;
+    s_stock_native_x0 = native_x0;
+    s_stock_args_ok = (width == 256 && height == 240 && native_x0 == 0 && native == cyc_frame_argb() && out[5] == 0xFF000000u);
+    out[0] = 0xFF123456u;
+    return s_stock_paint;
+}
+
 int main(void)
 {
     /* the numbers: square pixels, 240 rows, even widths, STOCK explicit */
@@ -37,6 +50,12 @@ int main(void)
     CHECK(nes_video_geometry_width_for(NES_VIDEO_FIT, 5120, 1440) == 854);    /* 32:9 */
     CHECK(nes_video_geometry_width_for(NES_VIDEO_FIT, 8000, 1000) == 854);    /* clamped at 32:9 */
     CHECK(nes_video_geometry_width_for(NES_VIDEO_FIT, 500, 1000) == 256);     /* clamped at 16:15 */
+    CHECK(cyc_window_initial_fit_width(NES_VIDEO_FIT, 426, 256, 240) == 426);
+    CHECK(cyc_window_initial_fit_width(NES_VIDEO_FIT, 426, 512, 480) == 852);
+    CHECK(cyc_window_initial_fit_width(NES_VIDEO_FIT, 426, 1024, 960) == 1704);
+    CHECK(cyc_window_initial_fit_width(NES_VIDEO_FIT, 0, 1024, 960) == 1024);
+    CHECK(cyc_window_initial_fit_width(NES_VIDEO_STOCK, 426, 1024, 960) == 1024);
+    CHECK(cyc_window_initial_fit_width(NES_VIDEO_21_9, 426, 2240, 960) == 2240);
     for (int w = 100; w < 3000; w += 7)
         for (int h = 100; h < 2000; h += 13) {
             int x = nes_video_geometry_width_for(NES_VIDEO_FIT, w, h);
@@ -108,6 +127,101 @@ int main(void)
     cyc_render_present(&w, &h);
     CHECK(cyc_render_native_origin(560) == 152);
     cyc_render_set_compositor(NULL, NULL);
+
+    /* stock-width compositing: off, the compositor is not called at 256; on, it is, with origin 0 and the native
+     * picture, and a decline presents the native picture itself */
+    cyc_video_request_width(256);
+    CHECK(cyc_video_apply_pending() && cyc_video_width() == 256);
+    cyc_render_set_compositor(stock, NULL);
+    s_stock_calls = 0;
+    s_stock_paint = 1;
+    cyc_render_frame_done();
+    const uint32_t *pic = cyc_render_present(&w, &h);
+    CHECK(w == 256 && h == 240 && s_stock_calls == 0 && pic == cyc_frame_argb());
+    CHECK(!cyc_render_stock_compositing());
+    cyc_render_set_stock_compositing(true);
+    CHECK(cyc_render_stock_compositing());
+    pic = cyc_render_present(&w, &h);
+    CHECK(w == 256 && h == 240 && s_stock_calls == 1 && pic != cyc_frame_argb() && pic[0] == 0xFF123456u);
+    CHECK(s_stock_args_ok);
+    CHECK(cyc_render_present(&w, &h) == pic && s_stock_calls == 1);   /* composed once per frame */
+    cyc_render_frame_done();
+    s_stock_paint = 0;                                                /* declined: the native picture */
+    pic = cyc_render_present(&w, &h);
+    CHECK(s_stock_calls == 2 && pic == cyc_frame_argb());
+    CHECK(cyc_render_present(&w, &h) == cyc_frame_argb() && s_stock_calls == 2);
+    CHECK(cyc_render_native_origin(256) == 0);
+    cyc_render_set_stock_compositing(false);
+    cyc_render_frame_done();
+    CHECK(cyc_render_present(&w, &h) == cyc_frame_argb() && s_stock_calls == 2);
+    cyc_render_set_stock_compositing(true);
+    cyc_video_request_width(560);                                     /* wide: the same compositor, the wide contract */
+    CHECK(cyc_video_apply_pending() && cyc_video_width() == 560);
+    s_stock_paint = 1;
+    cyc_render_present(&w, &h);
+    CHECK(w == 560 && s_stock_native_x0 == 152);
+    cyc_render_set_compositor(NULL, NULL);
+    cyc_render_set_stock_compositing(false);
+    /* Playback restores the committed width, including a Fit width which
+     * differs from the default drawable, and cancels stale resize requests. */
+    cyc_video_set_mode(NES_VIDEO_FIT);
+    CHECK(cyc_video_restore(NES_VIDEO_FIT, 426, 1920, 1080));
+    int dw, dh;cyc_video_drawable_size(&dw, &dh);
+    CHECK(cyc_video_mode()==NES_VIDEO_FIT && cyc_video_width()==426 && dw==1920 && dh==1080);
+    CHECK(!cyc_video_apply_pending());
+    CHECK(!cyc_video_restore(-1,426,1920,1080));
+    CHECK(!cyc_video_restore(NES_VIDEO_FIT,425,1920,1080));
+    CHECK(!cyc_video_restore(NES_VIDEO_FIT,866,1920,1080));
+    CHECK(!cyc_video_restore(NES_VIDEO_FIT,426,1920,0));
+    CHECK(!cyc_video_restore(NES_VIDEO_FIT,426,-1,1080));
+    CHECK(cyc_video_mode()==NES_VIDEO_FIT && cyc_video_width()==426);
+    cyc_video_window_resized(3440,1440);
+    CHECK(cyc_video_apply_pending() && cyc_video_width()==574);
+
+    /* Personal/split grids keep logical pixels through aspect-option order
+     * and real resizes, then return to the player's selected Fit geometry. */
+    cyc_video_override_width(256);
+    CHECK(cyc_video_mode()==NES_VIDEO_FIT && cyc_video_width()==574);
+    CHECK(cyc_video_apply_pending() && cyc_video_width()==256);
+    cyc_video_window_resized(1920,1080);
+    CHECK(!cyc_video_apply_pending() && cyc_video_width()==256);
+    cyc_video_set_mode(NES_VIDEO_32_9);
+    CHECK(!cyc_video_apply_pending() && cyc_video_mode()==NES_VIDEO_32_9 && cyc_video_width()==256);
+    cyc_video_override_width(512);
+    CHECK(cyc_video_apply_pending() && cyc_video_width()==512);
+    cyc_video_set_mode(NES_VIDEO_FIT);
+    cyc_video_window_resized(3440,1440);
+    CHECK(!cyc_video_apply_pending() && cyc_video_mode()==NES_VIDEO_FIT && cyc_video_width()==512);
+    cyc_video_override_width(0);
+    CHECK(cyc_video_apply_pending() && cyc_video_width()==574);
+
+    /* Multiple layout/aspect requests before the presentation boundary apply
+     * only the final requested geometry. Explicit legacy widths still work. */
+    cyc_video_override_width(256);
+    cyc_video_window_resized(1920,1080);
+    cyc_video_set_mode(NES_VIDEO_16_9);
+    cyc_video_override_width(0);
+    CHECK(cyc_video_apply_pending() && cyc_video_width()==426);
+    cyc_video_override_width(512);
+    CHECK(cyc_video_apply_pending() && cyc_video_width()==512);
+    cyc_video_request_width(301);
+    CHECK(cyc_video_apply_pending() && cyc_video_mode()==NES_VIDEO_STOCK && cyc_video_width()==300);
+    cyc_video_window_resized(1920,1080);
+    CHECK(!cyc_video_apply_pending() && cyc_video_width()==300);
+    cyc_video_set_mode(NES_VIDEO_FIT);
+    CHECK(cyc_video_apply_pending() && cyc_video_width()==426);
+
+    /* Replay's exact geometry wins at restore. The title's local layout is
+     * retained for subsequent resize/settings, including failed restores. */
+    cyc_video_override_width(512);
+    CHECK(cyc_video_apply_pending() && cyc_video_width()==512);
+    CHECK(cyc_video_restore(NES_VIDEO_FIT,426,1920,1080));
+    CHECK(!cyc_video_apply_pending() && cyc_video_width()==426);
+    CHECK(!cyc_video_restore(NES_VIDEO_FIT,425,1920,1080));
+    cyc_video_window_resized(3440,1440);
+    CHECK(cyc_video_apply_pending() && cyc_video_width()==512 && cyc_video_mode()==NES_VIDEO_FIT);
+    cyc_video_override_width(0);
+    CHECK(cyc_video_apply_pending() && cyc_video_width()==574);
     printf("%s (%d failures)\n", failures ? "FAILED" : "cyc_video_test passed", failures);
     return failures != 0;
 }
