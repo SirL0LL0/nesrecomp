@@ -33,7 +33,10 @@ The cycle backend now has a CMake entry point for existing game checkouts.
 It uses their ROM and game configuration and builds the cartridge hardware
 documented in [MAPPERS.md](MAPPERS.md), including the new mapper families.
 All generated code stays in the build directory. The original game's source,
-ROM, generated files and submodule checkout are read only.
+ROM, generated files and submodule checkout are read only. Generated code is
+never committed: configuration stops when git tracks recompiler output in the
+game's source tree (a file under `generated/`, or a C source carrying the
+recompiler's header), naming the files (`cmake/NesGeneratedCodePolicy.cmake`).
 
 Requires CMake 3.20+, a C11 compiler and Python 3.11+. The host recompiler is
 built automatically during configure. Cross builds must supply an already
@@ -49,7 +52,10 @@ its headless fallback.
 Windows game repositories can call `tools/build_cycle_windows.ps1` with
 `-ProjectRoot`, `-Rom` and optional `-BuildDir`, `-EngineRoot`, `-RecompUi` and
 `-CMakeArgs`. It uses the installed CMake executable and hidden native
-processes, generates cycle code during configure and builds Release.
+processes, generates cycle code during configure and builds Release. It does
+not choose a PPU implementation: the title's CMakeLists selection, else the
+engine default (HLE), applies unless the caller passes `-PpuImplementation
+LLE|HLE|FRAME` (`--ppu-impl` for `build_cycle.py` and the Linux/macOS scripts).
 `tools/package_cycle_windows.ps1` adds `-Target` and `-Title` and creates a
 ROM-free ZIP with SDL2, launcher assets, pristine preloaded packages and
 licenses. `-SkipBuild` requires an existing cycle production cache. Games
@@ -158,6 +164,12 @@ and says so. `BOXART file.tga` gives the launcher its art. Settings and every
 binding live in config.ini beside the executable
 ([README.md, The window](README.md#the-window)).
 
+`NESRECOMP_BUILD_PROFILE` decides how hard the compiler works, for every title:
+`quick` (the default; -O1, MSVC /O1) for day-to-day builds, `release` (CMake's
+Release flags, -O3) for published builds. It is an engine setting
+(`cmake/NesBuildProfile.cmake`); the build scripts take `-BuildProfile` /
+`--build-profile`. A title's CMakeLists does not set it.
+
 `-DNESRECOMP_DEV_UI=ON` builds the developer surface (the FDS drive bar, the
 F1-F4 and F6+ keys, coverage in the title bar); release builds leave it off.
 
@@ -167,11 +179,13 @@ modes to the menu, add menu rows, keep its own config.ini `[Game]` keys, run
 per-frame work, take developer options and add TCP commands. Headless builds
 compile it too.
 
-`MODS GAME_ID <id>` builds the mod runtime in (packages beside the executable
-in `mods/`, the launcher's Mods screen, the runtime menu's rows, mod records in
+Every windowed game has the mod runtime (packages beside the executable in
+`mods/`, the launcher's Mods screen, the runtime menu's rows, mod records in
 save states); game.toml `[[mod_function_hook]]` sites give its plugins hooks
-into the program. See [README.md, Game mods](README.md#game-mods). The
-project needs `CXX` among its languages.
+into the program. See [README.md, Game mods](README.md#game-mods). Packages
+target `GAME_ID <id>` when given, else game.toml `[game] output_prefix`, else
+the target name. `MODS` is accepted and gives a headless target the runtime.
+The runtime is C++; project.cmake enables `CXX` for windowed builds.
 
 Trusted character adapters can use `cyc_mod_set_ram_read_hook` to change a
 final RAM operand value at a specific instruction PC. The original read,
@@ -194,8 +208,7 @@ its host-side presentation and audio after loading a complete cycle save.
 
 ## Optional HD texture packs
 
-New cycle integrations add `MODS HD_PACKS GAME_ID "my-game"` to
-`nesrecomp_add_cycle_game`. The common host loads installed `[[hd_pack]]`
+New cycle integrations add `HD_PACKS` to `nesrecomp_add_cycle_game`. The common host loads installed `[[hd_pack]]`
 assets, optionally applies a verified IPS in memory, and presents the native
 PPU through the shared sampler. No game-specific HD callbacks are needed.
 See [Mod packages](../../docs/MOD_PACKAGES.md#mesen-hd-pack-features) for the
@@ -231,6 +244,25 @@ whose analog output stage the audio goes through (see the APU section of
 [README.md](README.md)); `"default"` or no key picks by board (famicom for the
 FDS, Namco 163, VRC6 and VRC7, nes otherwise). The program's `--console`
 option overrides it. Any other value fails code generation.
+
+Titles that route music by local view can capture the original driver's APU
+writes with `cyc_mod_set_apu_write_hook` inside an isolated native call, then
+render those timestamped writes through `cyc_apu_voice.h`. Each audio-only
+voice reuses the existing 2A03 channels, DMC and sampler; it advances no CPU,
+PPU, mapper, controller or guest DMA time. Calls run on the emulation thread,
+outside isolation, with a pure ROM callback for DMC samples. Cartridge
+expansion audio is excluded from these voices. Normal machine audio retains
+its existing implementation.
+
+Register local driver/voice continuations with
+`nes_mod_register_presentation_savestate_hook` and a pure preflight validator.
+The cycle serializer stores these hooks in `MOUT` records and restores them
+for current-build save/load and rollback. Simulation digests exclude `MOUT`,
+as they already exclude `AOUT`; ordinary `MOD ` records remain hashed. Use
+this only for presentation: authoritative sound requests, inputs and gameplay
+must stay in shared machine or ordinary mod state. Voice images are build
+specific, and the title must include the driver's state as well as its voice
+image to resume the same sound.
 
 ## Native coverage and rebuilding
 
@@ -338,3 +370,34 @@ it refuses CHR ROM, out-of-range addresses and isolated calls. The shared
 checks cover native/interpreter/reference parity, complete machine restoration
 after mantra capture, accepted password restore, persistence/history, no-save,
 text replacement, tile round trips, visible tile overrides and PNG compilation.
+
+## Shared project tools
+
+Game repositories keep title identity, image profiles, assets and specialized
+release validation. Their build wrappers use `tools/build_cycle.py` or
+`tools/build_cycle_windows.ps1`; Linux/macOS wrappers source
+`tools/build_cycle_linux.sh` / `tools/build_cycle_macos.sh` with title configuration
+and optional staging/validation functions. These entry points keep the title's
+own PPU selection (engine default HLE) unless the caller asks for one, and
+retain bounded build parallelism.
+
+`tools/package_cycle_windows.ps1` owns clean runtime staging, dependency notices,
+licensed redistributable discovery and verified archive replacement. Title
+recipes can pass `AdditionalFiles`, `ReadmeText`, `StageHook` and `ValidateStage`
+to retain stronger asset/catalog/source checks and specialized content. Player
+saves, settings and original images are rejected. `release_support.py` and
+`platform_common.sh` provide the same archive/data guards and build/tool-download
+primitives for recipes with a distinct package format.
+
+The shared `dbg.py` preserves the JSON-lines debug CLI and accepts `--host`,
+`--port` and `--json`. `verify_usa_rom.py` validates a title-supplied payload CRC
+and mapper before generation. `migrate_hints.py` migrates explicitly supplied
+revision symbols and optional original-image spans; unresolved and ambiguous
+entries remain reported, and migration is never run automatically during builds.
+
+## Optional Twitch chat package
+
+The Twitch chat overlay is opt-in per title. Add `TWITCH_CHAT` to
+`nesrecomp_add_cycle_game` to stage its default-off package; without the keyword
+the package is not staged, so it never appears on the Mods page and cannot be
+activated.

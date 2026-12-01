@@ -1,3 +1,4 @@
+#include "recomp_persistence/atomic_file.h"
 /* Host save files are explicit (--save-file), keeping unattended comparisons
  * reproducible. Write a complete temporary file and atomically replace only
  * after flushing it. Failed loads never reach this write path. */
@@ -71,33 +72,7 @@ static bool save_load(const char *path, unsigned region)
  * replaces the old one, or the old one stays. */
 static bool save_atomic(const char *path, const uint8_t *buffer, size_t n)
 {
-    char *temporary=(char *)malloc(strlen(path)+64);
-    if (!temporary) return false;
-    bool ok=true;
-    int fd=-1;
-    for (unsigned attempt=0;attempt<100;++attempt) {
-        snprintf(temporary,strlen(path)+64,"%s.tmp-%lu-%u",path,(unsigned long)save_pid(),attempt);
-        fd=save_open(temporary);
-        if (fd>=0 || errno!=EEXIST) break;
-    }
-    if (fd<0) ok=false;
-    if (ok) {
-        FILE *f=save_fdopen(fd,"wb");
-        if (!f) { save_close(fd); ok=false; }
-        else {
-            ok=fwrite(buffer,1,n,f)==n && fflush(f)==0 && save_flush(fd)==0;
-            if (fclose(f)) ok=false;
-        }
-    }
-    if (ok) {
-#ifdef _WIN32
-        ok=MoveFileExA(temporary,path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;
-#else
-        ok=rename(temporary,path)==0;
-#endif
-    }
-    if (fd>=0 && !ok) remove(temporary);
-    free(temporary); return ok;
+    return recomp_atomic_file_store(path, buffer, n) != 0;
 }
 static bool save_write(const char *path, unsigned region)
 {
@@ -108,4 +83,43 @@ static bool save_write(const char *path, unsigned region)
     bool ok=cyc_nvram_export(region,buffer,n) && save_atomic(path,buffer,n);
     if (!ok) fprintf(stderr,"cannot write save %s; previous file retained\n",path);
     free(buffer); return ok;
+}
+
+#ifdef _WIN32
+#include <direct.h>
+#define cyc_save_mkdir(p) _mkdir(p)
+#else
+#include <sys/stat.h>
+#define cyc_save_mkdir(p) mkdir((p), 0755)
+#endif
+static bool default_save_path(const char *image_path, const char *extension, char *out, size_t cap)
+{
+    char dir[900] = ".";
+#ifdef _WIN32
+    DWORD n = GetModuleFileNameA(NULL, dir, sizeof(dir));
+    if (n == 0 || n >= sizeof(dir)) strcpy(dir, ".");
+#else
+    /* The executable lives inside a read-only mount when launched through
+     * AppImage. Keep saves beside the outer image. */
+    const char *image = getenv("APPIMAGE");
+    if (image && image[0] == '/' && strlen(image) < sizeof(dir)) {
+        snprintf(dir, sizeof(dir), "%s", image);
+    } else {
+        ssize_t n = readlink("/proc/self/exe", dir, sizeof(dir) - 1);
+        if (n > 0) dir[n] = 0; else strcpy(dir, ".");
+    }
+#endif
+    char *cut = strrchr(dir, '/'), *bcut = strrchr(dir, '\\');
+    if (bcut > cut) cut = bcut;
+    if (cut) *cut = 0;
+    const char *base = image_path, *s1 = strrchr(image_path, '/'), *s2 = strrchr(image_path, '\\');
+    if (s1 && s1 + 1 > base) base = s1 + 1;
+    if (s2 && s2 + 1 > base) base = s2 + 1;
+    const char *dot = strrchr(base, '.');
+    int stem = (int)(dot ? (size_t)(dot - base) : strlen(base));
+    char saves[1000];
+    snprintf(saves, sizeof(saves), "%s/saves", dir);
+    if (cyc_save_mkdir(saves) != 0 && errno != EEXIST) return false;
+    int written = snprintf(out, cap, "%s/%.*s.%s", saves, stem, base, extension);
+    return written >= 0 && (size_t)written < cap;
 }

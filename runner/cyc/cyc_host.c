@@ -175,6 +175,9 @@
 
 #ifndef CYC_ORACLE
 #include "cyc_diagnostics.h"
+#ifndef CYC_ORACLE
+#include "cyc_path_report.h"
+#endif
 #include "cyc_hooks.h"
 #include "cyc_mod.h"
 #include "cyc_ramview.h"
@@ -1128,7 +1131,11 @@ static bool add_state_save(const char *spec)
 
 #include "cyc_save.inc"
 #ifndef CYC_ORACLE
-#include "cyc_fds_save.inc"
+#ifdef NESRECOMP_HAS_FDS
+#include <cyc_fds_save.inc>
+#else
+#include "cyc_disk_none.inc"
+#endif
 #endif
 
 /* Shared with game-owned password saves and the launcher's password editor. */
@@ -1345,7 +1352,12 @@ static int host_main(int argc, char **argv) {
         }
         else if (!strcmp(argv[i], "--load-state") && i + 1 < argc) load_state = argv[++i], headless = true;
         else if (!strcmp(argv[i], "--replay-exact")) replay_exact = true, headless = true;
-        else if (!strcmp(argv[i], "--mods-root") && i + 1 < argc) mods_root = argv[++i];
+        else if (!strcmp(argv[i], "--mods-root") && i + 1 < argc) {
+            mods_root = argv[++i];
+#if defined(CYC_WITH_SDL)
+            cyc_sdl_option("--mods-root",mods_root);
+#endif
+        }
         else if ((!strcmp(argv[i], "--virtual-pad") || !strcmp(argv[i], "--exit-after") ||
                   !strcmp(argv[i], "--config") || !strcmp(argv[i], "--tcp")) && i + 1 < argc) {
 #if defined(CYC_WITH_SDL)
@@ -1353,7 +1365,7 @@ static int host_main(int argc, char **argv) {
 #endif
             ++i;
         }
-        else if (!strcmp(argv[i], "--hidden") || !strcmp(argv[i], "--uncapped") || !strcmp(argv[i], "--pause-unfocused")) {
+        else if (!strcmp(argv[i], "--hidden") || !strcmp(argv[i], "--uncapped") || !strcmp(argv[i], "--pause-unfocused") || !strcmp(argv[i], "--paused")) {
 #if defined(CYC_WITH_SDL)
             cyc_sdl_option(argv[i], "");
 #endif
@@ -1414,6 +1426,9 @@ static int host_main(int argc, char **argv) {
     bool online_from_lobby=false;
 #ifdef NES_HOST_HAS_RECOMP_UI
     int lobby_round=1;
+    bool lobby_offline=false;
+    const char *lobby_window=getenv("NES_LOBBY_SELFTEST_WINDOW");
+    bool lobby_selftest=nes_host_lobby_selftest_role()&&(headless||(lobby_window&&!strcmp(lobby_window,"1")));
 #endif
 session_restart:
     save_file=offline_save_file;datach_save=offline_datach_save;
@@ -1558,6 +1573,15 @@ session_restart:
         NesFdsHleAnchor anchor = hle_anchor(bios_path, crc);
         hle_core.id_check = anchor.id_check;
         hle_core.id_pointer = anchor.id_pointer;
+        /* The anchor's fetch and operand read must be compiled as observed
+         * bus cycles for native intervals to run around them. */
+        {
+            unsigned seen = 0;
+            for (unsigned i = 0; i < cyc_native_observed_read_count; ++i)
+                seen += cyc_native_observed_reads[i] == anchor.id_check ||
+                        cyc_native_observed_reads[i] == (uint16_t)(anchor.id_check + 1);
+            hle_core.id_check_observed = anchor.id_check && seen == 2;
+        }
         hle_req.is_fds = true;
         hle_req.have_anchor = anchor.id_check != 0;
         hle_req.sides = cyc_fds_side_count();
@@ -1633,6 +1657,8 @@ session_restart:
         cyc_diagnostics_note("image %08X accepted; not the compiled image, running the cycle interpreter", cyc_prg_hash());
         fprintf(stderr, "accepted image %08X is not the image this build compiled; running on the cycle-accurate interpreter\n",
                 cyc_prg_hash());
+        cyc_path_report_fallback("alternate image %08X (compiled %08X): the whole run is interpreted",
+                                 cyc_prg_hash(), cyc_native_prg_hash);
     }
 #endif
     /* Windowed cartridges use the same save convention as disk games.
@@ -1651,7 +1677,7 @@ session_restart:
 #ifdef NESRECOMP_NET
     NesNetplayConfig netcfg;
 #ifdef NES_HOST_HAS_RECOMP_UI
-    if(headless && nes_host_lobby_selftest_role()) {
+    if(lobby_selftest && !lobby_offline) {
         if(!nes_host_lobby_init(cyc_native_display_name,rom_path)||nes_host_lobby_selftest_room(lobby_round,&netcfg)!=0)return 2;
         nes_netplay_set_pending_config(&netcfg);
     }
@@ -1737,6 +1763,10 @@ session_restart:
         char why[96];snprintf(why,sizeof why,"%s",nes_netplay_last_error());
         fprintf(stderr,"[cycle netplay] start refused: %s\n",why);cyc_net_shutdown();
 #ifdef NES_HOST_HAS_RECOMP_UI
+        if(lobby_selftest&&!lobby_offline) {
+            nes_host_lobby_returned(NULL,why);nes_host_lobby_selftest_report(lobby_round);
+            nes_host_lobby_shutdown();return 2;
+        }
         if(online_from_lobby&&!headless) {
             extern bool cyc_sdl_force_launcher;void cyc_ui_net_returned(const char *reason);
             cyc_ui_net_returned(why);cyc_sdl_force_launcher=true;free(image);goto session_restart;
@@ -1757,6 +1787,9 @@ session_restart:
         fprintf(stderr, "--replay-video: invalid geometry\n"); return 2;
     }
     cyc_diagnostics_note("game presentation ready");
+    /* Providers are settled (netplay chose its profile above): report them
+     * before frame 0, in the session log of every build. */
+    cyc_path_report_print(stdout, "startup");
 
 #endif
 
@@ -1782,6 +1815,18 @@ session_restart:
         char net_error[96];snprintf(net_error,sizeof net_error,"%s",nes_netplay_last_error());
         cyc_net_shutdown();
 #ifdef NES_HOST_HAS_RECOMP_UI
+        if(saves_ok&&result==3&&online_from_lobby&&lobby_selftest&&!lobby_offline) {
+            nes_host_lobby_returned(NULL,net_error);nes_host_lobby_selftest_report(lobby_round);
+            if(net_error[0]){nes_host_lobby_shutdown();return 2;}
+            const char *rounds=getenv("NES_LOBBY_SELFTEST_ROUNDS");int count=rounds?atoi(rounds):1;
+            if(lobby_round++<count){free(image);goto session_restart;}
+            nes_host_lobby_shutdown();
+            const char *offline=getenv("NES_LOBBY_SELFTEST_THEN_OFFLINE");
+            if(offline&&*offline&&*offline!='0') {
+                lobby_offline=true;free(image);goto session_restart;
+            }
+            return 0;
+        }
         if(saves_ok&&result==3&&online_from_lobby) {
             extern bool cyc_sdl_force_launcher;void cyc_ui_net_returned(const char *why);
             cyc_ui_net_returned(net_error);cyc_sdl_force_launcher=true;free(image);goto session_restart;
@@ -1832,7 +1877,19 @@ session_restart:
     WAV_RATE = cyc_session_audio_rate(WAV_RATE);
 #endif
 #ifdef NESRECOMP_NET
-    if(cyc_net_boot()!=0){cyc_net_shutdown();return 2;}
+    if(cyc_net_boot()!=0){
+#ifdef NES_HOST_HAS_RECOMP_UI
+        char why[96];snprintf(why,sizeof why,"%s",nes_netplay_last_error());
+#endif
+        cyc_net_shutdown();
+#ifdef NES_HOST_HAS_RECOMP_UI
+        if(lobby_selftest&&!lobby_offline) {
+            nes_host_lobby_returned(NULL,why);nes_host_lobby_selftest_report(lobby_round);
+            nes_host_lobby_shutdown();
+        }
+#endif
+        return 2;
+    }
 #endif
     FILE *wav_f = NULL;
     uint32_t wav_samples = 0;
@@ -1946,7 +2003,7 @@ session_restart:
             size_t n;
             while ((n = cyc_audio_read(pcm, 4096)) > 0) {
 #ifndef CYC_ORACLE
-                cyc_session_audio_mix(pcm,n);
+                cyc_session_audio_mix(pcm,n,WAV_RATE);
 #endif
                 if(wav_f&&!replay){fwrite(pcm, sizeof(int16_t), n, wav_f);wav_samples += (uint32_t)n;}
             }
@@ -2050,6 +2107,11 @@ session_restart:
                    (double)cyc_run_interp_other_cycles * pct);
         printf("\n");
     }
+    if (cyc_run_overlay_interp_instructions)
+        printf("  overlay fallback: %llu instructions (%llu cycles) of the modified cartridge image ran on the "
+               "interpreter (no validated native view)\n",
+               (unsigned long long)cyc_run_overlay_interp_instructions,
+               (unsigned long long)cyc_run_overlay_interp_cycles);
     if (cyc_native_ram_view_count)
         printf("  ram views: %u compiled (%u usable here), %llu entries, %llu validated, %llu rejected, "
                "%llu invalidated by stores, %llu block exits after code stores, %llu RAM instructions interpreted\n",
@@ -2129,14 +2191,29 @@ session_restart:
 #endif
     if (!save_write(save_file,0) || !save_write(datach_save,1)) return 2;
 #ifdef NESRECOMP_NET
-    bool net_failed=nes_netplay_last_error()[0]!=0;cyc_net_shutdown();
-    if(net_failed)return 2;
+    char net_failure[96];snprintf(net_failure,sizeof net_failure,"%s",nes_netplay_last_error());
+    cyc_net_shutdown();
+    if(net_failure[0]) {
 #ifdef NES_HOST_HAS_RECOMP_UI
-    if(headless && nes_host_lobby_selftest_role()) {
+        if(lobby_selftest&&!lobby_offline) {
+            nes_host_lobby_returned(NULL,net_failure);nes_host_lobby_selftest_report(lobby_round);
+            nes_host_lobby_shutdown();
+        }
+#endif
+        return 2;
+    }
+#ifdef NES_HOST_HAS_RECOMP_UI
+    if(lobby_selftest && !lobby_offline) {
         const char *rounds=getenv("NES_LOBBY_SELFTEST_ROUNDS");int count=rounds?atoi(rounds):1;
         nes_host_lobby_returned(NULL,NULL);nes_host_lobby_selftest_report(lobby_round);
         if(lobby_round++<count){free(image);goto session_restart;}
         nes_host_lobby_shutdown();
+        const char *offline=getenv("NES_LOBBY_SELFTEST_THEN_OFFLINE");
+        if(offline&&*offline&&*offline!='0') {
+            lobby_offline=true;
+            fprintf(stderr,"[lobby-selftest] starting fresh offline in the same process\n");
+            free(image);goto session_restart;
+        }
     }
 #endif
 #endif
@@ -2157,6 +2234,7 @@ int main(int argc, char **argv)
     cyc_diagnostics_startup();
 #endif
     int result = host_main(argc, argv);
+    cyc_path_report_print(stdout, "exit");
     cyc_diagnostics_exit(result);
     return result;
 }

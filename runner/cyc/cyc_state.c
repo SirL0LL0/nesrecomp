@@ -1,5 +1,6 @@
 /* cyc_state.c - save states and the isolated-call snapshot; see cyc_state.h. */
 #include "cyc_state.h"
+#include "recomp_persistence/atomic_file.h"
 
 #include "cpu6502.h"
 #include "cyc_core.h"
@@ -47,6 +48,10 @@ static uint32_t layout_signature(void)
 #endif
 #if NESRECOMP_PPU_HLE
                                , 0x505055484c450001ull /* packed PPU schema, HLE only */
+#endif
+#if NESRECOMP_PPU_NATIVE
+                               , 0x4e41544956450001ull /* native picture service schema */
+                               , sizeof(HwPpuRaster)
 #endif
                              };
     uint32_t h = 2166136261u;
@@ -110,6 +115,11 @@ static void set_err(char *err, size_t n, const char *msg)
 bool cyc_state_save(uint8_t **out, size_t *len, char *err, size_t err_len)
 {
     hw_native_flush();
+#if NESRECOMP_PPU_NATIVE
+    /* The saved PPU is the PPU at this instant, whatever host observations
+     * happened before (rollback digests compare these bytes). */
+    ppu_native_observe();
+#endif
     Buf b = { 0 };
     Header h;
     memset(&h, 0, sizeof(h));
@@ -137,6 +147,9 @@ bool cyc_state_save(uint8_t **out, size_t *len, char *err, size_t err_len)
     chunk(&b, TAG('P', 'I', 'C', 'I'), hw_frame_index, sizeof(hw_frame_index));
     chunk(&b, TAG('P', 'I', 'C', 'L'), hw_frame_lines, sizeof(hw_frame_lines));
     chunk(&b, TAG('P', 'I', 'C', 'B'), hw_frame_bg, sizeof(hw_frame_bg));
+#if NESRECOMP_PPU_NATIVE
+    chunk(&b, TAG('P', 'I', 'C', 'R'), &hw_ppu_raster, sizeof(hw_ppu_raster));
+#endif
     size_t apu_size;
     void *apu = apu_state_ptr(&apu_size);
     chunk(&b, TAG('A', 'P', 'U', ' '), apu, apu_size);
@@ -189,7 +202,7 @@ bool cyc_state_save(uint8_t **out, size_t *len, char *err, size_t err_len)
             set_err(err, err_len, msg);
             return false;
         }
-        chunk(&b, TAG('M', 'O', 'D', ' '), blob, MOD_ID_BYTES + (size_t)n);
+        chunk(&b, nes_mod_savestate_hook_presentation_at(i)?TAG('M','O','U','T'):TAG('M','O','D',' '), blob, MOD_ID_BYTES + (size_t)n);
     }
     free(blob);
     chunk(&b, TAG('E', 'N', 'D', ' '), NULL, 0);
@@ -256,6 +269,9 @@ bool cyc_state_load(const uint8_t *data, size_t len, char *err, size_t err_len)
     void *hle = fds_hle_state_ptr(&hle_size);
     const Chunk *ccpu = NULL, *chw = NULL, *ccart = NULL, *cchr = NULL, *cppu = NULL, *cpi = NULL, *cpl = NULL,
                 *cpb = NULL, *capu = NULL, *caudio = NULL, *cmed = NULL, *chle = NULL, *chost = NULL, *ctrace = NULL, *ctime = NULL, *czapper = NULL, *cregion = NULL;
+#if NESRECOMP_PPU_NATIVE
+    const Chunk *craster = NULL;
+#endif
     HwExtraTiming timing = {0};
     HwRegionTiming region = {0};
     HwZapper zapper = {0};
@@ -283,6 +299,10 @@ bool cyc_state_load(const uint8_t *data, size_t len, char *err, size_t err_len)
              sized(cpb, sizeof(hw_frame_bg)) && sized(capu, apu_size) && sized(ctrace, 12) &&
              caudio && apu_output_load(caudio->data, caudio->len, false) &&
              (hw_cart.chr_ram_len ? sized(cchr, hw_cart.chr_ram_len) : !cchr);
+#if NESRECOMP_PPU_NATIVE
+        craster = find(c, n, TAG('P', 'I', 'C', 'R'));
+        ok = ok && sized(craster, sizeof(hw_ppu_raster));
+#endif
         if (!ok) set_err(err, err_len, "save state sections do not match this machine");
         if (ok) {
             Header header;
@@ -343,8 +363,9 @@ bool cyc_state_load(const uint8_t *data, size_t len, char *err, size_t err_len)
         if (!validate) continue;
         const char *id = nes_mod_savestate_hook_id_at(i);
         const Chunk *rec = NULL;
+        uint32_t tag=nes_mod_savestate_hook_presentation_at(i)?TAG('M','O','U','T'):TAG('M','O','D',' ');
         for (int k = 0; k < n; ++k)
-            if (c[k].tag == TAG('M', 'O', 'D', ' ') && c[k].len >= MOD_ID_BYTES &&
+            if (c[k].tag == tag && c[k].len >= MOD_ID_BYTES &&
                 !strncmp((const char *)c[k].data, id, MOD_ID_BYTES))
                 rec = &c[k];
         if (!validate(rec ? rec->data + MOD_ID_BYTES : NULL, rec ? (int)(rec->len - MOD_ID_BYTES) : 0)) {
@@ -380,6 +401,9 @@ bool cyc_state_load(const uint8_t *data, size_t len, char *err, size_t err_len)
     memcpy(hw_frame_index, cpi->data, sizeof(hw_frame_index));
     memcpy(hw_frame_lines, cpl->data, sizeof(hw_frame_lines));
     memcpy(hw_frame_bg, cpb->data, sizeof(hw_frame_bg));
+#if NESRECOMP_PPU_NATIVE
+    memcpy(&hw_ppu_raster, craster->data, sizeof(hw_ppu_raster));
+#endif
     memcpy(apu, capu->data, apu_size);
     apu_output_load(caudio->data, caudio->len, true);
     memcpy(&cyc_trace_hash, ctrace->data, 8);
@@ -407,8 +431,9 @@ bool cyc_state_load(const uint8_t *data, size_t len, char *err, size_t err_len)
         NESModSavestateSet set = nes_mod_savestate_hook_find_set(id);
         if (!set) continue;
         const Chunk *rec = NULL;
+        uint32_t tag=nes_mod_savestate_hook_presentation_at(i)?TAG('M','O','U','T'):TAG('M','O','D',' ');
         for (int k = 0; k < n; ++k)
-            if (c[k].tag == TAG('M', 'O', 'D', ' ') && c[k].len >= MOD_ID_BYTES &&
+            if (c[k].tag == tag && c[k].len >= MOD_ID_BYTES &&
                 !strncmp((const char *)c[k].data, id, MOD_ID_BYTES))
                 rec = &c[k];
         /* No record: the mod starts from its empty state (it was not in the
@@ -427,23 +452,9 @@ bool cyc_state_save_file(const char *path, char *err, size_t err_len)
     uint8_t *data;
     size_t len;
     if (!cyc_state_save(&data, &len, err, err_len)) return false;
-    char tmp[1100];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    FILE *f = fopen(tmp, "wb");
-    bool ok = f && fwrite(data, 1, len, f) == len;
-    if (f) ok = fflush(f) == 0 && ok, fclose(f);
+    bool ok = recomp_atomic_file_store(path, data, len) != 0;
     free(data);
-    if (ok) {
-#ifdef _WIN32
-        ok = MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING) != 0;
-#else
-        ok = rename(tmp, path) == 0;
-#endif
-    }
-    if (!ok) {
-        remove(tmp);
-        set_err(err, err_len, "cannot write the save state file");
-    }
+    if (!ok) set_err(err, err_len, "cannot write the save state file");
     return ok;
 }
 
@@ -476,6 +487,9 @@ struct CycSnapshot {
     size_t    chr_len, apu_len, audio_len, media_len, hle_len, sound_len, views_len;
     size_t    wram_copy_len;
     HwPpu     ppu;
+#if NESRECOMP_PPU_NATIVE
+    HwPpuRaster raster;
+#endif
     CycRamViewStats view_stats;
     uint8_t   code_dirty;
     bool      frame_done, observe_hit, frame_end_hit;
@@ -550,6 +564,9 @@ static void snapshot_take(CycSnapshot *s, bool isolated)
     snapshot_cart_copy(s->cart, &hw_cart, s->wram_copy_len);
     if (s->chr_len) memcpy(s->chr, hw_cart.chr + hw_cart.chr_ram_base, s->chr_len);
     s->ppu = ppu;
+#if NESRECOMP_PPU_NATIVE
+    s->raster = hw_ppu_raster;
+#endif
     memcpy(s->apu, apu_state_ptr(&n), s->apu_len);
     apu_output_save(s->audio, s->audio_len);
     fds_media_snapshot(s->media);
@@ -595,6 +612,9 @@ void cyc_snapshot_restore(const CycSnapshot *s)
     snapshot_cart_copy(&hw_cart, s->cart, s->wram_copy_len);
     if (s->chr_len) memcpy(hw_cart.chr + hw_cart.chr_ram_base, s->chr, s->chr_len);
     ppu = s->ppu;
+#if NESRECOMP_PPU_NATIVE
+    hw_ppu_raster = s->raster;
+#endif
     memcpy(apu_state_ptr(&n), s->apu, s->apu_len);
     apu_output_load(s->audio, s->audio_len, true);
     fds_media_restore(s->media);

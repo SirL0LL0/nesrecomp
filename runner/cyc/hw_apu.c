@@ -19,7 +19,9 @@
 #include "hw_internal.h"
 
 #include "cyc_core.h"
+#include "cyc_apu_voice.h"
 #include "cyc_trace.h"
+#include "cyc_ring.h"
 #include "hw.h"
 
 #include <float.h>
@@ -110,6 +112,8 @@ unsigned apu_operation_pending, apu_operation_deadline = 1;
 bool apu_operation_active;
 static bool operation_running;
 static bool operation_eligible;
+/* Why the operation is not engaged; host-only, never serialized. */
+static const char *operation_decline = "not_powered";
 #define APU_SYNC() apu_operation_sync()
 #else
 #define APU_SYNC() ((void)0)
@@ -146,7 +150,7 @@ static const uint16_t noise_period_table[16] = {
 #define AUDIO_BAND_PHASES 256
 #define AUDIO_BAND_TAPS (2 * AUDIO_BAND_HALF + 1)
 #define AUDIO_BAND_RING 256u /* power of two, comfortably longer than 2*HALF */
-static struct {
+typedef struct {
     bool     on;
     int      console;              /* CYC_CONSOLE_NES or CYC_CONSOLE_FAMICOM, while on */
     CycAudioSynthesis synthesis;
@@ -168,7 +172,16 @@ static struct {
      * it before any serializer/snapshot may replace the channel state. */
     double   base_level;
     uint8_t  level_dirty, level_dmc;
-} audio;
+    /* Host policy bits (CYC_AUDIO_UNOBSERVED_*): nobody hears this output, so
+     * the console output stage (sampler, filters, PCM ring: the AOUT
+     * continuation, outside simulation digests) does no work. Tone
+     * generators, lengths, sweeps, envelopes, IRQs and DMC keep running:
+     * they are machine state and are hashed for netplay. */
+    unsigned unobserved;
+} ApuAudio;
+static ApuAudio audio;
+static bool voice_busy;
+static uint64_t unobserved_output_cycles, unobserved_spans;
 
 static double audio_band_kernel[(AUDIO_BAND_PHASES + 1) * AUDIO_BAND_TAPS];
 static bool audio_band_kernel_ready;
@@ -422,6 +435,19 @@ static void audio_emit(double level)
 }
 
 void apu_debug_emit(double level) { APU_SYNC(); audio_emit(level); }
+
+void cyc_audio_output_unobserved(unsigned source, bool unobserved)
+{
+    unsigned next = unobserved ? (audio.unobserved | source) : (audio.unobserved & ~source);
+    if (next == audio.unobserved) return;
+    /* Pending operation clocks belong to the previous policy. */
+    APU_SYNC();
+    if (!audio.unobserved) ++unobserved_spans;
+    audio.unobserved = next;
+    /* The sampler restarts on a sample boundary rather than averaging the
+     * frozen partial sample with audible output. Filters keep their history. */
+    if (!next) { audio.phase = 0; audio.acc = 0; audio.count = 0; }
+}
 
 static void audio_band_flush(double position)
 {
@@ -696,7 +722,8 @@ static void audio_cycle(void)
 #endif
 #endif
 
-    level += hw_cart_audio_level();
+    if (!voice_busy) level += hw_cart_audio_level();
+    if (audio.unobserved) { ++unobserved_output_cycles; return; }
     audio_output_cycle(level);
 }
 
@@ -1048,7 +1075,11 @@ void apu_cycle(void)
 bool apu_native_masked_irq_ready(void)
 {
 #if NESRECOMP_APU_OPERATION
-    if (apu_operation_active) return false;
+    /* The deferred operation holds no CPU-visible change before its
+     * deadline: bring it current when one is due, then judge the settled
+     * frame IRQ exactly as the per-cycle executor's state is judged. */
+    if (apu_operation_active && apu_operation_pending >= apu_operation_deadline)
+        apu_operation_sync();
 #endif
     return apu.frame_irq && apu.frame_irq_out && !apu.irq_inhibit && !apu.five_step &&
            !apu.frame_irq_clear && (apu.reset_delay & 0x80) &&
@@ -1057,7 +1088,7 @@ bool apu_native_masked_irq_ready(void)
              apu.implicit_abort | apu.implicit_abort_armed);
 }
 
-bool apu_native_interval_ready(void)
+static bool native_ready(uint8_t oam_dma)
 {
 #if NESRECOMP_APU_OPERATION
     if (apu_operation_active && apu_operation_pending >= apu_operation_deadline)
@@ -1066,7 +1097,7 @@ bool apu_native_interval_ready(void)
     /* No memory transfer may be requested during an independent run. The
      * DMC output unit can keep shifting its already-owned bytes normally.
      * The frame sequencer may clock envelopes/lengths, but cannot raise IRQ. */
-    return !(apu.oam_dma | apu.dmc_dma |
+    return !(oam_dma | apu.dmc_dma |
 #if NESRECOMP_APU_DMC_REFERENCE
              apu.dmc_bytes |
 #endif
@@ -1075,6 +1106,11 @@ bool apu_native_interval_ready(void)
              apu.frame_irq_out | apu.dmc_irq) &&
            (apu.irq_inhibit || (apu.five_step && !apu.frame_irq));
 }
+
+bool apu_native_interval_ready(void) { return native_ready(apu.oam_dma); }
+/* The sprite DMA itself is the interval's owner (hw_machine.c); every other
+ * condition, including a pending or requested sample DMA, still refuses. */
+bool apu_native_transfer_ready(void) { return native_ready(0); }
 
 /* The output shifter can run independently until it consumes its byte and
  * asks the memory reader for another. Leave the request cycle itself, all
@@ -1175,6 +1211,7 @@ static unsigned constant_output_limit(unsigned limit)
 #if NESRECOMP_APU_OPERATION
     if (operation_running) return limit;
 #endif
+    if (audio.unobserved) return limit;
     double room = audio.cycles_per_sample - audio.phase;
     if (!(room >= 2.0) || room > 2147483647.0) return 0;
     n = (unsigned)room - 1;
@@ -1204,7 +1241,9 @@ static void constant_output_run(unsigned cycles)
     apu.len[CH_PULSE2].halt = (apu.reg[4] & 0x20) != 0;
     apu.len[CH_TRIANGLE].halt = (apu.reg[8] & 0x80) != 0;
     apu.len[CH_NOISE].halt = (apu.reg[12] & 0x20) != 0;
-    if (audio.synthesis == CYC_AUDIO_SYNTH_BAND_LIMITED) {
+    if (audio.unobserved) {
+        unobserved_output_cycles += cycles;
+    } else if (audio.synthesis == CYC_AUDIO_SYNTH_BAND_LIMITED) {
         audio_band_advance(cycles);
     } else {
 #if NESRECOMP_APU_OPERATION && FLT_RADIX == 2 && FLT_MANT_DIG == 24 && DBL_MANT_DIG == 53
@@ -1328,10 +1367,10 @@ void apu_native_interval_run(unsigned cycles)
     uint64_t hr_skipped = apu_native_event_cycles;
 #endif
 #if !NESRECOMP_APU_LEVEL_REFERENCE
-    /* The machine proved no DMA/IRQ deadline and no expansion device on these
-     * boards. Dense audible timers and short runs keep the simpler executor. */
-    if (cycles >= 8 && audio.on && !apu.strobe &&
-        (hw_cart.mapper == 0 || hw_cart.mapper == 1 || hw_cart.mapper == 4 || hw_cart.mapper == 66) &&
+    /* The machine proved no DMA/IRQ deadline; a board clocked per CPU cycle
+     * (expansion audio) never reaches here (hw_native_interval_run). Dense
+     * audible timers and short runs keep the simpler executor. */
+    if (cycles >= 8 && audio.on && !apu.strobe && !hw_cart.watch_cpu && !hw_cart.clock_late &&
         !(apu.len[CH_TRIANGLE].count && apu.tri_linear && apu.tri_period >= 2 && apu.tri_period < 8) &&
         !(apu.len[CH_NOISE].count && apu.noise_period < 8)) {
         while (cycles >= 4) {
@@ -1352,7 +1391,12 @@ void apu_sample_irq(void)
     if (apu_operation_active && apu_operation_pending >= apu_operation_deadline)
         apu_operation_sync();
 #endif
-    hw.irq_line = apu.frame_irq_out | apu.dmc_irq | (uint8_t)hw_cart_irq();
+    bool cart = hw_cart_irq();
+    uint8_t line = (uint8_t)(apu.frame_irq_out | apu.dmc_irq | (uint8_t)cart);
+    if (line && !hw.irq_line)
+        cyc_ring_push(CYC_EV_IRQ_EDGE, (uint16_t)((apu.frame_irq_out ? 1 : 0) | (apu.dmc_irq ? 2 : 0) | (cart ? 4 : 0)),
+                      (uint32_t)ppu.scanline << 16 | ppu.dot);
+    hw.irq_line = line;
     if (apu.frame_irq && !apu.irq_inhibit) apu.frame_irq_out = 1;
 }
 
@@ -1392,9 +1436,9 @@ static void oam_dma_put(void)
     }
 }
 
-static void dmc_dma_get(void)
+static void dmc_dma_get_value(uint8_t value)
 {
-    apu.dmc_buffer = hw_bus_read(apu.dmc_addr);
+    apu.dmc_buffer = value;
     apu.dmc_have_buffer = 1;
     if (++apu.dmc_addr == 0) apu.dmc_addr = 0x8000;
     if (apu.dmc_bytes > 0) apu.dmc_bytes--;
@@ -1410,6 +1454,7 @@ static void dmc_dma_get(void)
     apu.oam_dma_aligned = 0;
     apu.dmc_dma_cooldown = 2;
 }
+static void dmc_dma_get(void) {dmc_dma_get_value(hw_bus_read(apu.dmc_addr));}
 
 /* A DMA cycle. Put cycles write (the sprite DMA's $2004 store) or wait; get
  * cycles read. With both DMAs pending, the sprite DMA has the put cycles
@@ -1457,6 +1502,51 @@ void dma_cycle(void)
     }
 }
 
+/* In its steady phase a sprite DMA alternates a get (page:index) and a put
+ * ($2004) on the APU's put phase alone. With no sample DMA pending, that
+ * schedule is fixed, so the machine runs a stretch of it as one operation:
+ * this plans the stores, hw_machine.c advances the devices in one interval.
+ * The start and every sample-DMA collision stay on dma_cycle. */
+unsigned apu_oam_transfer_status(uint8_t *page)
+{
+    APU_SYNC();
+    *page = apu.oam_dma_page;
+    if (!apu.oam_dma) return APU_OAM_NONE;
+    if (apu.dmc_dma) return APU_OAM_DMC;
+    /* Unaligned after the first get only follows a sample fetch. */
+    if (apu.oam_dma_first || apu.oam_dma_halt || !apu.oam_dma_aligned)
+        return apu.oam_dma_index ? APU_OAM_DMC : APU_OAM_START;
+    return APU_OAM_STEADY;
+}
+
+unsigned apu_oam_transfer_run(unsigned cycles, const uint8_t *ram, uint8_t *stores, unsigned *count,
+                              unsigned *first, uint8_t *bus, bool *read)
+{
+    APU_SYNC();
+    bool put = apu.put != 0;
+    unsigned j = 0, n = 0;
+    *first = 0;
+    while (j < cycles) {
+        bool store = put ^ (j & 1u);
+        ++j;
+        if (store) {
+            if (!n) *first = j;
+            *bus = stores[n++] = apu.oam_dma_value;
+            *read = false;
+            if (++apu.oam_dma_index == 0) {
+                apu.oam_dma = 0;
+                apu.oam_dma_aligned = 0;
+                break;
+            }
+        } else {
+            *bus = apu.oam_dma_value = ram[(apu.oam_dma_page << 8 | apu.oam_dma_index) & 0x7FFu];
+            *read = true;
+        }
+    }
+    *count = n;
+    return j;
+}
+
 void dma_end_of_cycle(void)
 {
     /* The implicit abort's DMA only runs on the cycle right after it is
@@ -1481,21 +1571,7 @@ void *apu_state_ptr(size_t *size)
     return &apu;
 }
 
-void apu_power_on(void)
-{
-#if NESRECOMP_APU_OPERATION
-    apu_operation_pending = 0;
-    apu_operation_deadline = 1;
-    operation_running = false;
-    operation_eligible = false;
-#if FLT_RADIX == 2 && FLT_MANT_DIG == 24 && DBL_MANT_DIG == 53 && FLT_EVAL_METHOD == 0
-    operation_eligible = !NESRECOMP_APU_LEVEL_REFERENCE && fegetround() == FE_TONEAREST &&
-        !hw_pal() && (hw_cart.mapper == 0 || hw_cart.mapper == 1 ||
-        hw_cart.mapper == 4 || hw_cart.mapper == 66);
-#endif
-    apu_operation_active = operation_eligible;
-#endif
-    apu_native_event_spans = apu_native_event_cycles = 0;
+static void apu_reset_channels(void) {
     audio.level_dirty = 1;
     memset(&apu, 0, sizeof(apu));
     apu.put = 1;
@@ -1510,6 +1586,36 @@ void apu_power_on(void)
     apu.noise_lfsr = 1;
     apu.noise_period = noise_period_table[0];
     apu.tri_out = 15;
+}
+void apu_power_on(void)
+{
+    /* A new machine must not inherit the previous match's queued PCM,
+     * sampler or analog filter history. Hosts enable their selected output
+     * rate after power-on, just as they do in a fresh process. The user's
+     * console/synthesis requests remain separate bootstrap settings, and the
+     * host's unobserved-output policy bits are host state, not machine state. */
+    unsigned unobserved = audio.unobserved;
+    memset(&audio, 0, sizeof(audio));
+    audio.unobserved = unobserved;
+#if NESRECOMP_APU_OPERATION
+    apu_operation_pending = 0;
+    apu_operation_deadline = 1;
+    operation_running = false;
+    operation_eligible = false;
+#if FLT_RADIX == 2 && FLT_MANT_DIG == 24 && DBL_MANT_DIG == 53 && FLT_EVAL_METHOD == 0
+    operation_decline = NESRECOMP_APU_LEVEL_REFERENCE ? "level_reference" :
+        fegetround() != FE_TONEAREST ? "rounding_mode" :
+        hw_pal() ? "region" :
+        (hw_cart.watch_cpu || hw_cart.clock_late) ? "board" :
+        NULL;
+    operation_eligible = operation_decline == NULL;
+#else
+    operation_decline = "float_format";
+#endif
+    apu_operation_active = operation_eligible;
+#endif
+    apu_native_event_spans = apu_native_event_cycles = 0;
+    apu_reset_channels();
 }
 
 /* Bootstrap policy, not serialized machine state. Both executors materialize
@@ -1596,5 +1702,139 @@ void hr_apu_print(void)
            (unsigned long long)hr_apu_calls, (unsigned long long)hr_apu_iv_cycles,
            (unsigned long long)apu_native_event_cycles, (unsigned long long)apu_native_event_spans,
            (unsigned long long)hr_audio_cycles, (unsigned)apu.irq_inhibit, (unsigned)apu.five_step, (unsigned)apu.dmc_playing);
+#if NESRECOMP_APU_OPERATION
+    hr_print("HR_apu_operation built=1 eligible=%u active=%u decline=%s board=%u\n",
+             (unsigned)operation_eligible, (unsigned)apu_operation_active,
+             operation_eligible ? (apu_operation_active ? "none" : "session_policy") : operation_decline,
+             (unsigned)hw_cart.mapper);
+#else
+    hr_print("HR_apu_operation built=0 eligible=0 active=0 decline=reference_build board=%u\n",
+             (unsigned)hw_cart.mapper);
+#endif
+    hr_print("HR_unobserved audio_output_cycles=%llu spans=%llu now=%u picture=produced\n",
+             (unsigned long long)unobserved_output_cycles, (unsigned long long)unobserved_spans, audio.unobserved);
 }
 #endif
+
+/* Audio-only contexts use the same 2A03 and sampler, never the master clock.
+ * The engine owns one emulation thread; calls cannot nest or run in an
+ * isolated CPU scope. Keep the large output buffer off the C stack. */
+struct CycApuVoice {
+    HwApu state;
+    ApuAudio output;
+    unsigned rate;
+    uint8_t mute;
+    CycApuSampleRead read;
+    void *read_ctx;
+};
+static struct {
+    HwApu state;
+    ApuAudio output;
+    uint8_t mute;
+#if NESRECOMP_APU_OPERATION
+    unsigned pending,deadline;
+    bool active,running;
+#endif
+} voice_backup;
+typedef struct {
+    uint32_t schema,rate,mute;
+    HwApu state;
+    ApuOutputState output;
+} ApuVoiceImage;
+
+static bool voice_enter(CycApuVoice *v) {
+    if(!v||voice_busy||hw_isolated)return false;
+    APU_SYNC();
+    voice_backup.state=apu;voice_backup.output=audio;voice_backup.mute=audio_mute_mask;
+#if NESRECOMP_APU_OPERATION
+    voice_backup.pending=apu_operation_pending;voice_backup.deadline=apu_operation_deadline;
+    voice_backup.active=apu_operation_active;voice_backup.running=operation_running;
+    apu_operation_active=false;apu_operation_pending=0;operation_running=false;
+#endif
+    apu=v->state;audio=v->output;audio_mute_mask=v->mute;voice_busy=true;
+    return true;
+}
+static void voice_leave(CycApuVoice *v) {
+    v->state=apu;v->output=audio;v->mute=audio_mute_mask;
+    apu=voice_backup.state;audio=voice_backup.output;audio_mute_mask=voice_backup.mute;
+#if NESRECOMP_APU_OPERATION
+    apu_operation_pending=voice_backup.pending;apu_operation_deadline=voice_backup.deadline;
+    apu_operation_active=voice_backup.active;operation_running=voice_backup.running;
+#endif
+    voice_busy=false;
+}
+CycApuVoice *cyc_apu_voice_new(unsigned rate,CycApuSampleRead read,void *ctx) {
+    if(!rate||rate>384000||voice_busy||hw_isolated)return NULL;
+    CycApuVoice *v=(CycApuVoice *)calloc(1,sizeof *v);if(!v)return NULL;
+    v->rate=rate;v->read=read;v->read_ctx=ctx;
+    if(!voice_enter(v)){free(v);return NULL;}
+    apu_reset_channels();apu_audio_enable(true,(int)rate);
+    voice_leave(v);return v;
+}
+void cyc_apu_voice_free(CycApuVoice *v) {if(!voice_busy)free(v);}
+bool cyc_apu_voice_run(CycApuVoice *v,const CycApuWrite *writes,size_t count,
+                       unsigned cycles,uint8_t channels) {
+    if(!v||(!writes&&count)||count>512||!cycles||cycles>65536)return false;
+    for(size_t i=0;i<count;i++) {
+        unsigned a=writes[i].addr;
+        if(writes[i].cycle>cycles||(i&&writes[i].cycle<writes[i-1].cycle)||
+           a<0x4000||a>0x4017||a==0x4014||a==0x4016)return false;
+    }
+    if(!voice_enter(v))return false;
+    apu_set_audio_mute((uint8_t)(~channels&31));
+    size_t event=0;
+    for(unsigned cycle=0;cycle<=cycles;cycle++) {
+        while(event<count&&writes[event].cycle==cycle) {
+            apu_write(writes[event].addr,writes[event].value);++event;
+        }
+        if(cycle==cycles)break;
+        apu_cycle_run();
+        /* An audio fetch services the same DMC output/buffer state. It never
+         * repeats a CPU read, steals guest time or touches the live bus. */
+        if(apu.dmc_dma&&(apu.dmc_playing||apu.implicit_abort)&&!apu.put) {
+            if(apu.dmc_dma_halt)apu.dmc_dma_halt=0;
+            else dmc_dma_get_value(v->read?v->read(v->read_ctx,apu.dmc_addr):0);
+        }
+        dma_end_of_cycle();
+    }
+    voice_leave(v);return true;
+}
+size_t cyc_apu_voice_read(CycApuVoice *v,int16_t *samples,size_t count) {
+    if(!samples||!voice_enter(v))return 0;
+    size_t n=apu_audio_read(samples,count);voice_leave(v);return n;
+}
+size_t cyc_apu_voice_state_size(void) {return sizeof(ApuVoiceImage);}
+bool cyc_apu_voice_state_get(CycApuVoice *v,void *out,size_t size) {
+    if(!out||size!=sizeof(ApuVoiceImage)||!voice_enter(v))return false;
+    ApuVoiceImage image;memset(&image,0,sizeof image);
+    image.schema=1;image.rate=v->rate;image.mute=audio_mute_mask;image.state=apu;
+    apu_output_save(&image.output,sizeof image.output);
+    voice_leave(v);memcpy(out,&image,sizeof image);return true;
+}
+static bool voice_image_valid(CycApuVoice *v,const ApuVoiceImage *s) {
+    if(!v||s->schema!=1||s->rate!=v->rate||s->mute>31)return false;
+    const HwApu *a=&s->state;
+    if(a->put>1||a->five_step>1||a->irq_inhibit>1||a->counter>41566||
+       !a->dmc_bits||a->dmc_bits>8||a->dmc_level>127||a->dmc_timer>1022||
+       !a->dmc_timer||(a->dmc_timer&1)||a->dmc_rate<2||a->dmc_rate>1022||(a->dmc_rate&1)||
+       a->dmc_bytes>4081||a->dmc_addr<0x8000||a->dmc_sample_addr<0xc000||a->dmc_sample_len>4081||
+       a->tri_step>31||a->tri_out>15||a->tri_period>2047||a->tri_timer>2047||
+       a->noise_lfsr>32767||a->noise_period>4068||a->noise_timer>4068||a->noise_env.decay>15||
+       a->oam_dma||a->strobe||a->shift_delay[0]||a->shift_delay[1])return false;
+    for(unsigned i=0;i<2;i++)if(a->pulse[i].step>7||a->pulse[i].period>2047||
+        a->pulse[i].timer>2047||a->pulse[i].env.decay>15||a->pulse[i].sweep_divider>7)return false;
+    if(s->output.enabled!=1||s->output.cycles_per_sample!=cyc_cpu_hz()/v->rate)return false;
+    if(!voice_enter(v))return false;
+    bool ok=apu_output_load(&s->output,sizeof s->output,false);voice_leave(v);return ok;
+}
+bool cyc_apu_voice_state_valid(CycApuVoice *v,const void *data,size_t size) {
+    if(!data||size!=sizeof(ApuVoiceImage))return false;
+    ApuVoiceImage image;memcpy(&image,data,sizeof image);return voice_image_valid(v,&image);
+}
+bool cyc_apu_voice_state_set(CycApuVoice *v,const void *data,size_t size) {
+    if(!data||size!=sizeof(ApuVoiceImage))return false;
+    ApuVoiceImage image;memcpy(&image,data,sizeof image);
+    if(!voice_image_valid(v,&image)||!voice_enter(v))return false;
+    apu=image.state;audio_mute_mask=(uint8_t)image.mute;
+    bool ok=apu_output_load(&image.output,sizeof image.output,true);voice_leave(v);return ok;
+}

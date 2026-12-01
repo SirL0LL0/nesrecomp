@@ -16,12 +16,24 @@
 #
 # The runtime is C11. Only the oracle and the recomp-ui glue are C++.
 
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/NesSharedRuntime.cmake")
+
 set(NESRECOMP_CYC_DIR ${CMAKE_CURRENT_LIST_DIR})
 include("${NESRECOMP_CYC_DIR}/../recomp_net.cmake")
 include(${NESRECOMP_CYC_DIR}/ppu_implementation.cmake)
 
-option(NESRECOMP_APU_OPERATION "Experimental timestamped native APU operation" OFF)
-option(NESRECOMP_NATIVE_WAIT_LOOPS "Enable qualified native CPU wait operations for this title" OFF)
+# The native timestamped APU operation is the default for every title and
+# platform; it engages at power-on wherever its runtime eligibility holds
+# (hw_apu.c apu_power_on) and counts why it declines (HR_apu_operation).
+# OFF is the deliberate reference build: the per-cycle APU executor only.
+option(NESRECOMP_APU_OPERATION "Native timestamped APU operation (OFF: per-cycle reference APU)" ON)
+# Native wait operations are the default for every title. The recompiler
+# recognizes wait loops by shape (JMP-self, LDA-zp/BPL|BEQ-back,
+# TAY/LDA-zp/BNE/JMP-back; cyc_codegen.c emit_instruction) and the runtime
+# admits each entry by the loop's exit condition and the machine state,
+# counting every declined candidate by reason (HR_wait). OFF is the
+# reference build that executes every wait iteration as instructions.
+option(NESRECOMP_NATIVE_WAIT_LOOPS "Native CPU wait operations (OFF: execute wait loops as instructions)" ON)
 if(NESRECOMP_NATIVE_WAIT_LOOPS)
     add_compile_definitions(NESRECOMP_NATIVE_WAIT_LOOPS=1)
 endif()
@@ -32,14 +44,40 @@ if(NESRECOMP_APU_OPERATION)
         APPEND PROPERTY COMPILE_DEFINITIONS NESRECOMP_APU_OPERATION=1)
 endif()
 
+# The path report (cyc_path_report.h) names where each build-fixed provider
+# selection came from: the engine default (read from the file that declares
+# it) or a build option that differs from it (a title's CMakeLists or the
+# command line). Only cyc_path_report.c sees these definitions.
+function(_nesrecomp_path_source key file regex value)
+    file(STRINGS "${file}" _line REGEX "${regex}")
+    string(REGEX MATCH "${regex}" _match "${_line}")
+    set(_default "${CMAKE_MATCH_1}")
+    set(_is_default 0)
+    if(_default MATCHES "^(ON|OFF)$")
+        if((value AND _default) OR (NOT value AND NOT _default))
+            set(_is_default 1)
+        endif()
+    elseif("${value}" STREQUAL "${_default}")
+        set(_is_default 1)
+    endif()
+    # Plain tokens only: a definition with spaces or ';' does not survive
+    # every generator's command line. cyc_path_report.c spells the text.
+    set_property(SOURCE "${NESRECOMP_CYC_DIR}/cyc_path_report.c" APPEND PROPERTY
+        COMPILE_DEFINITIONS NESRECOMP_PATH_${key}_IS_DEFAULT=${_is_default} NESRECOMP_PATH_${key}_DEFAULT=${_default})
+endfunction()
+_nesrecomp_path_source(PPU "${NESRECOMP_CYC_DIR}/ppu_implementation.cmake"
+    "set[(]NESRECOMP_PPU_IMPL \"([A-Z]+)\" CACHE" "${NESRECOMP_PPU_IMPL}")
+_nesrecomp_path_source(APU "${CMAKE_CURRENT_LIST_FILE}"
+    "^option[(]NESRECOMP_APU_OPERATION \"[^\"]*\" (ON|OFF)[)]" "${NESRECOMP_APU_OPERATION}")
+_nesrecomp_path_source(WAIT "${CMAKE_CURRENT_LIST_FILE}"
+    "^option[(]NESRECOMP_NATIVE_WAIT_LOOPS \"[^\"]*\" (ON|OFF)[)]" "${NESRECOMP_NATIVE_WAIT_LOOPS}")
+
 set(NESRECOMP_CYC_SOURCES
+    ${NESRECOMP_DISK_SOURCES}
     ${NESRECOMP_CYC_DIR}/cpu6502.c
     ${NESRECOMP_CYC_DIR}/cpu6502_interp.c
     ${NESRECOMP_CYC_DIR}/hw_machine.c
     ${NESRECOMP_CYC_DIR}/hw_mapper.c
-    ${NESRECOMP_CYC_DIR}/hw_fds.c
-    ${NESRECOMP_CYC_DIR}/hw_fds_audio.c
-    ${NESRECOMP_CYC_DIR}/hw_fds_hle.c
     ${NESRECOMP_CYC_DIR}/vendor/emu2413/emu2413.c
     ${NESRECOMP_CYC_DIR}/hw_ppu.c
     ${NESRECOMP_CYC_DIR}/hw_apu.c
@@ -50,11 +88,10 @@ set(NESRECOMP_CYC_SOURCES
     ${NESRECOMP_CYC_DIR}/cyc_ramview.c
     ${NESRECOMP_CYC_DIR}/cyc_host.c
     ${NESRECOMP_CYC_DIR}/cyc_diagnostics.c
+    ${NESRECOMP_CYC_DIR}/cyc_path_report.c
     ${NESRECOMP_CYC_DIR}/cyc_accuracycoin.c
     ${NESRECOMP_CYC_DIR}/cyc_png.c
-    ${NESRECOMP_CYC_DIR}/cyc_disk_action.c
     ${NESRECOMP_CYC_DIR}/cyc_overlay.c
-    ${NESRECOMP_CYC_DIR}/cyc_fds_bios.c
     # Game additions (cyc_host_extras.h, cyc_session.h), mod hook sites
     # (cyc_hooks.h), the machine as mods see it (cyc_mod.h), save states
     # (cyc_state.h) and the presented picture (cyc_video.h, cyc_render.h).
@@ -73,7 +110,11 @@ set(NESRECOMP_CYC_SOURCES
     ${NESRECOMP_CYC_DIR}/../src/mod_savestate.c
     ${NESRECOMP_CYC_DIR}/../src/rollback/nes_session_config.c
 )
-set(NESRECOMP_CYC_INCLUDE_DIRS ${NESRECOMP_CYC_DIR} ${NESRECOMP_CYC_DIR}/../include)
+if(NOT NESRECOMP_DISK_SOURCES)
+    set(NESRECOMP_DISK_BIOS_SOURCE "${NESRECOMP_CYC_DIR}/cyc_disk_none.c")
+    list(APPEND NESRECOMP_CYC_SOURCES ${NESRECOMP_CYC_DIR}/cyc_disk_none.c)
+endif()
+set(NESRECOMP_CYC_INCLUDE_DIRS ${NESRECOMP_CYC_DIR} ${NESRECOMP_CYC_DIR}/../include ${NESRECOMP_DISK_INCLUDE_DIRS})
 # The scheduler and what it runs besides the machine (hook sites, isolated
 # mod calls and the snapshot they are undone with), for tests that link the
 # machine without a host.
@@ -87,6 +128,14 @@ set(NESRECOMP_CYC_SCHEDULER_SOURCES
     ${NESRECOMP_CYC_DIR}/../src/mod_savestate.c
 )
 option(NESRECOMP_DEV_UI "Window developer surface: FDS drive bar, dev keys (F1-F4, F6+), coverage title" OFF)
+# A headless (development) program keeps the build machine's disk image and
+# BIOS paths as its defaults. A windowed program never does: the player picks
+# the image in the launcher, so it carries no path of the machine that built
+# it. AUTO follows the target; ON or OFF forces it for every target.
+set(NESRECOMP_BUILD_INPUT_PATHS "AUTO" CACHE STRING
+    "Compile the build machine's input paths in as defaults (AUTO: headless targets only)")
+set_property(CACHE NESRECOMP_BUILD_INPUT_PATHS PROPERTY STRINGS AUTO ON OFF)
+set(NESRECOMP_SHADER_PRESET_DIR "" CACHE PATH "Shared GLSL presets to stage under assets/shaders")
 set(NESRECOMP_CYC_LIBRARIES "")
 if(UNIX)
     # The C runtime's NTSC palette uses sin/cos. C++ oracle linking can hide
@@ -145,7 +194,9 @@ function(nesrecomp_cyc_enable_sdl target)
     endif()
     target_sources(${target} PRIVATE ${NESRECOMP_CYC_DIR}/cyc_sdl.c ${NESRECOMP_CYC_DIR}/cyc_input.c
         ${NESRECOMP_CYC_DIR}/cyc_settings.c ${NESRECOMP_CYC_DIR}/cyc_tcp.c
-        ${NESRECOMP_CYC_DIR}/cyc_chat.c ${NESRECOMP_CYC_DIR}/cyc_affinity.c)
+        ${NESRECOMP_CYC_DIR}/cyc_chat.c ${NESRECOMP_CYC_DIR}/cyc_affinity.c
+        ${NESRECOMP_CYC_DIR}/cyc_shader.c)
+    target_compile_definitions(${target} PRIVATE CYC_WITH_GLSL)
     if(WIN32)
         target_link_libraries(${target} PRIVATE ws2_32)
     endif()
@@ -155,6 +206,15 @@ function(nesrecomp_cyc_enable_sdl target)
     endif()
     set_property(TARGET ${target} PROPERTY NESRECOMP_CYC_SDL TRUE)
     target_link_libraries(${target} PRIVATE SDL2::SDL2)
+    if(NESRECOMP_SHADER_PRESET_DIR AND NOT (ANDROID OR EMSCRIPTEN))
+        if(NOT IS_DIRECTORY "${NESRECOMP_SHADER_PRESET_DIR}")
+            message(FATAL_ERROR "NESRECOMP_SHADER_PRESET_DIR does not name a preset directory")
+        endif()
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory "${NESRECOMP_SHADER_PRESET_DIR}"
+                "$<TARGET_FILE_DIR:${target}>/assets/shaders"
+            VERBATIM)
+    endif()
     if(WIN32)
         add_custom_command(TARGET ${target} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:SDL2::SDL2> $<TARGET_FILE_DIR:${target}>)
@@ -200,7 +260,7 @@ endfunction()
 # game id and image identity, so it is generated next to the executable at
 # build-system generation time instead of being kept in every game; the trusted
 # plugin it names ("nesrecomp.replay-capture") is in the shared cyc_replay.c.
-# Called by nesrecomp_add_cycle_game(... MODS) for every mods title.
+# Called by nesrecomp_add_cycle_game for every title with the mod runtime.
 function(nesrecomp_cyc_stage_replay_package target game_id rom_crc32)
     string(TOLOWER "${rom_crc32}" crc)
     file(GENERATE
@@ -232,7 +292,9 @@ id = \"nesrecomp.replay-capture\"
 ")
 endfunction()
 
-# Windowed mod-enabled titles carry this content-free, default-off package.
+# Opt-in: only a title that passes TWITCH_CHAT stages this content-free,
+# default-off package. Without it the chat overlay never appears on the Mods page
+# and cannot be activated.
 function(nesrecomp_cyc_stage_chat_package target game_id rom_crc32)
     string(TOLOWER "${rom_crc32}" crc)
     file(GENERATE

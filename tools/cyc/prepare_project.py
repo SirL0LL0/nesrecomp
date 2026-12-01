@@ -62,22 +62,45 @@ def mod_identity(path):
     return '%08x' % zlib.crc32(data[skip:])
 
 
-def native_interval_board(path, fds):
-    """Build-time eligibility only; runtime still proves each device deadline.
+def default_game_id(config):
+    """The game id mod packages target when nesrecomp_add_cycle_game gives no
+    GAME_ID: game.toml [game] output_prefix as a lower-case slug ('' when the
+    title has none; project.cmake then uses the target's name)."""
+    prefix = str(config.get('game', {}).get('output_prefix', ''))
+    slug = ''.join(c if c.isascii() and c.isalnum() else '-' for c in prefix.lower())
+    return '-'.join(part for part in slug.split('-') if part)
 
-    Reading the complete NES2 mapper number prevents accidentally qualifying
-    an extended board whose low byte resembles a qualified board.
-    """
+
+KNOWN_DEVICES = Path(__file__).resolve().parent / 'known_devices.tsv'
+
+
+def input_device(path, fds):
+    """The cartridge database's input device for this dump (tools/cyc/known_devices.tsv,
+    from the pinned MesenNesDB.txt): the NES 2.0 default expansion device number, or ''
+    when the database has none (standard controllers, an unknown dump, a disk image).
+    Keyed by the CRC-32 of PRG+CHR: the payload after the iNES header and any trainer."""
     if fds:
-        return '0'
-    with path.open('rb') as stream:
-        head = stream.read(16)
-    if len(head) != 16 or head[:4] != b'NES\x1a':
-        return '0'
-    mapper = (head[6] >> 4) | (head[7] & 0xf0)
-    if head[7] & 0x0c == 0x08:
-        mapper |= (head[8] & 0x0f) << 8
-    return '1' if mapper in (0, 1, 4, 66) else '0'
+        return ''
+    data = path.read_bytes()
+    if len(data) < 16 or data[:4] != b'NES\x1a':
+        return ''
+    payload = data[16 + (512 if data[6] & 4 else 0):]
+    crc = '%08X' % zlib.crc32(payload)
+    for line in KNOWN_DEVICES.read_text(encoding='utf-8').splitlines():
+        if line.startswith(crc + '\t'):
+            return line.split('\t')[1]
+    return ''
+
+
+def native_interval_board(path, fds):
+    """Build native device intervals in for every board, region and medium.
+
+    Eligibility is a runtime contract, not a board list: each board states its
+    next CPU-visible event (hw_cart_native_deadline) or names why it cannot
+    yet, and stays on the full clock, counted (HR_board, HR_full_reason).
+    """
+    del path, fds
+    return '1'
 
 
 def cmake_quote(value):
@@ -100,6 +123,7 @@ def main():
     game = args.game.resolve() if args.game else None
     seeds = args.seeds.resolve() if args.seeds else None
     captures = args.captures.resolve() if args.captures else None
+    config = {}
     if game:
         dependencies.append(game)
         config = tomllib.loads(game.read_text(encoding='utf-8'))
@@ -159,11 +183,18 @@ def main():
             raise RuntimeError(f'NESRecomp produced no cycle sources; see {log}')
         stamp.write_text(json.dumps({p.name: digest(p) for p in sources}), encoding='utf-8', newline='\n')
     manifest = ''
-    for name, values in [('CYC_PROJECT_SOURCES', sources), ('CYC_PROJECT_DEPENDS', dependencies),
+    for name, values in [('CYC_PROJECT_SOURCES', sources), ('CYC_PROJECT_DEPENDS', dependencies + [KNOWN_DEVICES]),
                          ('CYC_PROJECT_ROM', [rom]), ('CYC_PROJECT_ROM_SHA256', [digest(rom)]),
                          ('CYC_PROJECT_LAUNCHER_SHA256', [launcher_digest(rom)]),
                          ('CYC_PROJECT_NATIVE_INTERVALS', [native_interval_board(rom, fds)]),
-                         ('CYC_PROJECT_MOD_CRC32', [mod_identity(rom)])]:
+                         ('CYC_PROJECT_MOD_CRC32', [mod_identity(rom)]),
+                         # The game id mod packages target when the title names none.
+                         ('CYC_PROJECT_GAME_ID', [default_game_id(config)]),
+                         # Accessories decided at build time (project.cmake).
+                         ('CYC_PROJECT_INPUT_DEVICE', [input_device(rom, fds)]),
+                         # Release checks (tools/check_embedded_data.py) read these.
+                         ('CYC_PROJECT_FDS_BIOS', [bios] if fds else []),
+                         ('CYC_PROJECT_CODE_MAP', sorted((folder / 'generated').glob('game_cyc_code.txt')))]:
         manifest += 'set(' + name + '\n' + ''.join('  ' + cmake_quote(p.as_posix() if isinstance(p, Path) else p) + '\n' for p in values) + ')\n'
     (out / 'sources.cmake').write_text(manifest, encoding='utf-8', newline='\n')
 

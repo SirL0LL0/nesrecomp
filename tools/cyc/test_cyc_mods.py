@@ -31,6 +31,7 @@ python tools/cyc/test_cyc_mods.py --recompiler build/cyc/recompiler/NESRecomp.ex
     [--toolchain build/cyc/nested_build.json] [--source RUNNER_CYC_DIR]
 """
 import argparse
+import os
 from pathlib import Path
 import re
 import shutil
@@ -44,8 +45,8 @@ NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 FRAMES = 40
 
 
-def run(cmd, cwd, log, timeout=900, ok=(0,)):
-    p = subprocess.run([str(x) for x in cmd], cwd=cwd, capture_output=True, text=True, timeout=timeout,
+def run(cmd, cwd, log, ok=(0,)):
+    p = subprocess.run([str(x) for x in cmd], cwd=cwd, capture_output=True, text=True,
                        creationflags=NO_WINDOW)
     Path(log).write_text(' '.join(str(x) for x in cmd) + '\n' + p.stdout + p.stderr)
     if ok is not None and p.returncode not in ok:
@@ -77,7 +78,7 @@ def build(args, out, name, extras, defines=()):
              f'include("{args.source_.as_posix()}/cyc.cmake")',
              'file(GLOB GEN CONFIGURE_DEPENDS "generated/*_cyc*.c")',
              'add_executable(mods ${NESRECOMP_CYC_SOURCES} ${GEN}' +
-             (f' "{(args.source_ / "tests" / "mods" / "mod_test_extras.c").as_posix()}"' if extras else '') + ')',
+             (f' "{(Path(__file__).resolve().parents[2] / "runner" / "cyc" / "tests" / "mods" / "mod_test_extras.c").as_posix()}"' if extras else '') + ')',
              'target_include_directories(mods PRIVATE ${NESRECOMP_CYC_INCLUDE_DIRS})',
              'target_link_libraries(mods PRIVATE ${NESRECOMP_CYC_LIBRARIES})',
              'target_compile_definitions(mods PRIVATE _CRT_SECURE_NO_WARNINGS ' + ' '.join(defines) + ')']
@@ -111,10 +112,10 @@ def main():
     args = ap.parse_args()
     args.toolchain_ = nested_build.Toolchain.from_args(args)
     here = Path(__file__).resolve().parent
-    args.source_ = (args.source or here.parents[1] / 'runner' / 'cyc').resolve()
+    args.source_ = Path(args.source or os.environ.get('NESRECOMP_TEST_RUNTIME') or here.parents[1] / 'runner' / 'cyc').resolve()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    run([sys.executable, here / 'fds_mod_fixtures.py', '--out', out], out, out / 'fixtures.log')
+    run([sys.executable, Path(os.environ.get('NESRECOMP_TEST_DISK_TOOLS', here)) / 'fds_mod_fixtures.py', '--out', out], out, out / 'fixtures.log')
     layout = {n: int(a, 16) for n, a in (l.split() for l in (out / 'layout.txt').read_text().splitlines())}
 
     # ---- codegen: keys ----
@@ -160,6 +161,18 @@ def main():
         if lines != base or not m or int(m[1]) < 30 or int(m[2]):
             raise AssertionError(f'observers {flavour}: {m and m.groups()}')
     print('return observers: actual and handled RTS, explicit isolated hook permission, full machine parity')
+    for flavour, extra in (('native', []), ('interp', ['--interp-only'])):
+        p, lines, _ = play(exe, fmods, out, f'view_{flavour}', ['--test-mode', 'view'] + extra)
+        m = re.search(r'view-test: ok=(\d+) bad=(\d+)', p.stdout)
+        if lines != base or not m or int(m[1]) < 30 or int(m[2]):
+            raise AssertionError(f'operand views {flavour}: {m and m.groups()}')
+    print('writable operand views: native/interpreter stores and RMW, physical RAM preserved, legacy read-only contract')
+    for flavour, extra in (('native', []), ('interp', ['--interp-only'])):
+        p, lines, _ = play(exe, fmods, out, f'nested_{flavour}', ['--test-mode','nested'] + extra)
+        m = re.search(r'nested-test: ok=(\d+) bad=(\d+)',p.stdout)
+        if lines!=base or not m or int(m[1])<30 or int(m[2]):
+            raise AssertionError(f'nested budgets {flavour}: {m and m.groups()}')
+    print('nested native calls: enclosing budget enforced, fresh larger call succeeds, complete isolation')
     ring = fmods / 'iso_ring.txt'
     run([exe, out / 'disk.fds', '--fds-bios', out / 'bios' / 'disksys.rom', '--frames', FRAMES, '--test-mode', 'iso',
          '--ring-out', ring], fmods, fmods / 'iso_ring.log')

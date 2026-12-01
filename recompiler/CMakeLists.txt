@@ -3,6 +3,10 @@ project(NESRecomp C)
 
 set(CMAKE_C_STANDARD 11)
 
+# No build-machine path in the program (toml.c's __FILE__, debug info).
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/NesBuildPaths.cmake")
+nesrecomp_map_build_paths("${CMAKE_CURRENT_LIST_DIR}/.." "nesrecomp" "${CMAKE_BINARY_DIR}" "build")
+
 # Pure C11, zero external dependencies
 add_executable(NESRecomp
     src/main_nes.c
@@ -30,4 +34,10 @@ if(MSVC)
     # /utf-8: sources are UTF-8; without it MSVC on a CJK code page (932/936/949)
     # misreads multibyte chars and can swallow the newline ending a // comment.
     target_compile_options(NESRecomp PRIVATE /W3 /WX- /utf-8)
+endif()
+
+if(NESRECOMP_DISK_INCLUDE_DIRS)
+    target_compile_definitions(NESRecomp PRIVATE NESRECOMP_HAS_FDS=1)
+    target_include_directories(NESRecomp PRIVATE ${NESRECOMP_DISK_INCLUDE_DIRS})
+    set_target_properties(NESRecomp PROPERTIES OUTPUT_NAME FDSRecomp)
 endif()
