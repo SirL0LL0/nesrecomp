@@ -62,6 +62,8 @@ void nes_runner_register_session_keys(void){
 static void publish(const NesNetplayInput *rows,int slots,int replay) {
     memset(s_rows,0,sizeof s_rows);if(slots>4)slots=4;if(slots>0)memcpy(s_rows,rows,(size_t)slots*sizeof *rows);
     s_replay=replay!=0;
+    cyc_audio_output_unobserved(CYC_AUDIO_UNOBSERVED_REPLAY,s_replay&&!cyc_session_audio_consumers());
+    cyc_picture_unobserved(CYC_PICTURE_UNOBSERVED_REPLAY,s_replay);
 }
 static void resim(int begin){(void)begin;/* each admitted frame carries its replay flag */}
 void cyc_net_prepare(NesNetplayConfig *cfg) {
@@ -107,14 +109,29 @@ static uint8_t test_pad(uint8_t local) {
     uint8_t b=0x01;if((t+seed*17)%180>150)b=0x02;
     if((t+seed*11)%51<13)b|=0x80;if((t+seed*7)%80<65)b|=0x40;return b;
 }
-int cyc_net_admit_game(uint8_t local,uint32_t game) {
+static int admit_staged(void) {
     const char *ticks=getenv("NES_NET_MATCH_TICKS");
     if(ticks&&atoi(ticks)>0&&nes_netplay_sim_tick()>=(uint32_t)atoi(ticks))nes_netplay_request_quiesce();
     if(cyc_net_leaving())return NES_NETPLAY_ADMIT_STALL;
-    nes_netplay_stage_local(nes_netplay_input(test_pad(local),game));
     int a=nes_netplay_poll_admit();
     if(a){nes_rb_state_invalidate();s_tick_start=SDL_GetPerformanceCounter();}
     return a;
+}
+int cyc_net_admit_game(uint8_t local,uint32_t game) {
+    nes_netplay_stage_local(nes_netplay_input(test_pad(local),game));
+    return admit_staged();
+}
+int cyc_net_admit_players(const uint8_t pads[4],const uint32_t game[4],bool muted) {
+    int first=nes_netplay_input_player(),count=nes_netplay_local_player_count();
+    if(!nes_netplay_bundled_inputs())count=1;
+    NesNetplayInput inputs[3]={0};
+    for(int i=0;i<count&&i<3;i++) {
+        int p=first+i;
+        if(!muted&&p>=0&&p<4)inputs[i]=nes_netplay_input(i?pads[p]:test_pad(pads[p]),game[p]);
+    }
+    if(nes_netplay_bundled_inputs())nes_netplay_stage_local_players(inputs);
+    else nes_netplay_stage_local(inputs[0]);
+    return admit_staged();
 }
 int cyc_net_admit(uint8_t local) {return cyc_net_admit_game(local,0);}
 void cyc_net_input(uint8_t buttons[2]) {
@@ -157,6 +174,8 @@ void cyc_net_shutdown(void) {
             (unsigned long long)hw_native_interval_cycles,(unsigned long long)hw_native_interval_spans);
     }
     nes_netplay_shutdown();s_replay=false;
+    cyc_audio_output_unobserved(CYC_AUDIO_UNOBSERVED_REPLAY,false);
+    cyc_picture_unobserved(CYC_PICTURE_UNOBSERVED_REPLAY,false);
     /* Return to the build's offline policy only after the match has ended. */
     cyc_apu_operation_select(cyc_apu_operation_available());
     cyc_native_wait_select(cyc_native_wait_available());

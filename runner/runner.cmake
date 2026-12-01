@@ -7,6 +7,12 @@
 #   target_include_directories(MyGame PRIVATE ${NESRECOMP_RUNNER_INCLUDE_DIRS} ${CMAKE_SOURCE_DIR})
 #   target_link_libraries(MyGame SDL2::SDL2)
 
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/NesSharedRuntime.cmake")
+# Legacy titles generate into their build or an ignored generated/ folder;
+# refuse a source tree that tracks recompiler output.
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/NesGeneratedCodePolicy.cmake")
+nesrecomp_reject_tracked_generated_code("${CMAKE_CURRENT_SOURCE_DIR}")
+
 set(NESRECOMP_RUNNER_ROOT ${CMAKE_CURRENT_LIST_DIR})
 
 # launcher.c uses DbgHelp for native Windows crash backtraces.  Game projects
@@ -55,6 +61,7 @@ set(NESRECOMP_RUNNER_SOURCES
     ${NESRECOMP_RUNNER_ROOT}/src/override_chr.c
     ${NESRECOMP_RUNNER_ROOT}/src/chr_codec.c
     ${NESRECOMP_RUNNER_ROOT}/src/hdpack.c
+    ${NESRECOMP_RUNNER_ROOT}/src/hdpack_audio.c
     # Verified-enhancement shadow QoL layer (default OFF; byte-identical when
     # off). See runner/src/{audio_shadow,apu_shadow,color_lut}.{c,h} and
     # docs/SHADOW_ENHANCEMENTS.md.

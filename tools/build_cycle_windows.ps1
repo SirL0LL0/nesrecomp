@@ -5,7 +5,13 @@ param(
     [string]$BuildDir = 'build_release',
     [string]$EngineRoot,
     [string]$RecompUi,
-    [string[]]$CMakeArgs = @()
+    [string[]]$CMakeArgs = @(),
+    [int]$Jobs = 4,
+    [string]$Generator,
+    # Empty: the title's own selection, else the engine default (HLE).
+    [ValidateSet('', 'LLE', 'HLE', 'FRAME', 'NATIVE')][string]$PpuImplementation = '',
+    # quick (default): fast day-to-day build; release: full optimization (cmake/NesBuildProfile.cmake).
+    [ValidateSet('quick', 'release')][string]$BuildProfile = 'quick'
 )
 $ErrorActionPreference = 'Stop'
 $ProjectRoot = (Resolve-Path -LiteralPath $ProjectRoot).Path
@@ -39,8 +45,23 @@ function Invoke-CycleBuild([string[]]$ToolArgs) {
         if ($process.ExitCode) { throw "CMake failed ($($process.ExitCode))" }
     } finally { $process.Dispose() }
 }
-$configure = @('-S',$ProjectRoot,'-B',$build,'-G','Visual Studio 17 2022','-A','x64',
-    "-DNESRECOMP_ROOT=$EngineRoot",'-DNESRECOMP_BACKEND=cycle',"-DNESRECOMP_ROM=$Rom",'-DNESRECOMP_ENABLE_TRACE:BOOL=OFF')
+$cacheFile=Join-Path $build 'CMakeCache.txt'
+if (-not $Generator -and (Test-Path -LiteralPath $cacheFile)) {
+    $match=[regex]::Match((Get-Content -LiteralPath $cacheFile -Raw),'(?m)^CMAKE_GENERATOR:INTERNAL=(.*)\r?$')
+    if ($match.Success) { $Generator=$match.Groups[1].Value.TrimEnd("`r") }
+}
+if (-not $Generator) { $Generator='Visual Studio 17 2022' }
+if ($Jobs -lt 1) { throw 'Jobs must be positive.' }
+$configure = @('-S',$ProjectRoot,'-B',$build,'-G',$Generator,
+    "-DNESRECOMP_ROOT=$EngineRoot",'-DNESRECOMP_BACKEND=cycle',"-DNESRECOMP_ROM=$Rom",'-DNESRECOMP_ENABLE_TRACE:BOOL=OFF',
+    "-DNESRECOMP_BUILD_PROFILE=$BuildProfile")
+# Never force a PPU implementation the caller did not ask for. Without a
+# request, clear any cached value (earlier versions of this script forced HLE
+# into the cache) so the title's CMakeLists or the engine default resolves it.
+if ($PpuImplementation) { $configure += "-DNESRECOMP_PPU_IMPL=$PpuImplementation" }
+elseif (-not ($CMakeArgs | Where-Object { $_ -match '^-DNESRECOMP_PPU_IMPL[:=]' })) { $configure += '-UNESRECOMP_PPU_IMPL' }
 if ($RecompUi) { $configure += "-DNESRECOMP_RECOMP_UI=$RecompUi" }
+if ($Generator -like 'Visual Studio*') { $configure += @('-A','x64') }
+else { $configure += '-DCMAKE_BUILD_TYPE=Release' }
 Invoke-CycleBuild ($configure + $CMakeArgs)
-Invoke-CycleBuild @('--build',$build,'--config','Release','--parallel','4')
+Invoke-CycleBuild @('--build',$build,'--config','Release','--parallel',"$Jobs")

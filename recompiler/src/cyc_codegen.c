@@ -62,6 +62,7 @@
 
 #include "cpu6502_decoder.h"
 #include "../../common/nes_fds.h"
+#include "../../common/nes_fds_hle.h"
 
 /* A compiled block is valid for one PRG bank at one CPU address, because the
  * bytes at an address in $8000-$FFFF depend on which bank the mapper has
@@ -484,6 +485,12 @@ typedef struct {
     /* Subroutines that take inline argument bytes after the JSR and return
      * past them: bytes per target address, 0 for an ordinary subroutine. */
     uint8_t  inline_jsr[0x10000];
+    /* ROM bytes whose bus cycles a board observes by address: compiled as
+     * full bus cycles (cpu6502.h cpu_fetch_rom_observed), never folded into a
+     * native interval. The FDS BIOS's disk-ID anchor JSR: its opcode fetch and
+     * first operand read (runner/cyc/hw_fds_hle.c fds_hle_snoop). */
+    uint16_t observed[2];
+    unsigned observed_count;
 } Program;
 
 /* The FDS BIOS (disksys.rom, CRC32 5E607DCF) passes arguments inline after
@@ -929,12 +936,21 @@ static bool cart_ram_view(const Emit *e) {
     return e->view && e->ram->cartridge && e->P >= 0x6000 && e->P < 0x8000;
 }
 
+/* A ROM address in [addr, addr + len) whose bus cycle a board observes. */
+static bool observed_range(const Emit *e, uint16_t addr, unsigned len) {
+    if (!e->p || e->view) return false;
+    for (unsigned i = 0; i < e->p->observed_count; i++)
+        if ((uint16_t)(e->p->observed[i] - addr) < len) return true;
+    return false;
+}
+
 static const char *read_const(Emit *e, uint16_t addr, int f) {
     uint8_t v;
     if (!LIVE(e) && known_byte(e, addr, &v)) {
         const char *reader = cart_ram_view(e) ? "cpu_read_code_ram" : "cpu_read_rom";
         if (e->checked_prg && !e->view && (uint16_t)(addr - e->P) >= (uint16_t)op_length(e->opcode))
             reader = "cpu_read_checked_rom";
+        if (observed_range(e, addr, 1)) reader = "cpu_read_rom_observed";
         return str("%s(0x%04X, 0x%02X, %s)",
                    reader, addr, v, flags(f));
     }
@@ -1222,7 +1238,7 @@ static void emit_read(Emit *e, const OpDef *d) {
 static void emit_write(Emit *e, const OpDef *d) {
     WriteReach reach = write_reach(e, d->am);
     addressing(e, d->am, true, false);
-    ln(e, "cpu_write(ea, %s, CYC_POLL | CYC_DONE);", d->body);
+    ln(e, "cpu_ram_write(%s, ea, %s, CYC_POLL | CYC_DONE);", INTERP(e) ? "pc" : str("0x%04X", e->P), d->body);
     if (!bank_exit(e, reach)) { ram_store_check(e, d->am); go_next(e); }
 }
 
@@ -1230,9 +1246,10 @@ static void emit_rmw(Emit *e, const OpDef *d) {
     WriteReach reach = write_reach(e, d->am);
     addressing(e, d->am, true, false);
     ln(e, "uint8_t v = cpu_read(ea, 0), r;");
-    ln(e, "cpu_write(ea, v, 0);");
+    ln(e, "v = cpu_ram_rmw_value(%s, ea, v);", INTERP(e) ? "pc" : str("0x%04X", e->P));
+    ln(e, "cpu_ram_write(%s, ea, v, 0);", INTERP(e) ? "pc" : str("0x%04X", e->P));
     ln(e, "%s", d->body);
-    ln(e, "cpu_write(ea, r, CYC_POLL | CYC_DONE);");
+    ln(e, "cpu_ram_write(%s, ea, r, CYC_POLL | CYC_DONE);", INTERP(e) ? "pc" : str("0x%04X", e->P));
     if (d->post) ln(e, "%s", d->post);
     if (!bank_exit(e, reach)) { ram_store_check(e, d->am); go_next(e); }
 }
@@ -1252,7 +1269,7 @@ static void emit_sh(Emit *e, const OpDef *d) {
     const char *value = fix == 'y' ? "(uint8_t)(cpu.y & h)"
                       : !strcmp(d->name, "SHX") ? "(uint8_t)(cpu.x & h)"
                       : "(uint8_t)(cpu.a & (cpu.x | 0xF5) & h)";
-    ln(e, "cpu_write(ea, %s, CYC_POLL | CYC_DONE);", value);
+    ln(e, "cpu_ram_write(%s, ea, %s, CYC_POLL | CYC_DONE);", INTERP(e) ? "pc" : str("0x%04X", e->P), value);
     /* The written high byte can be ANDed with the index: any address. */
     if (!bank_exit(e, reach)) { ram_store_check(e, AM_INDY); go_next(e); }
 }
@@ -1510,8 +1527,10 @@ static void emit_instruction(Emit *e) {
     /* A service owns its boundary fetches. Publish only preceding generated
      * work before attempting it; failed admission leaves this label's rank
      * intact for ordinary fallthrough. No virtual opcode fetch is recorded. */
+    /* The wait services fetch their instructions themselves on the native
+     * cursor: none may cover a bus-observed byte. */
     if (e->p && !cart_ram_view(e) && !e->live && e->opcode == 0x4c &&
-        !hook_site_here(e) &&
+        !hook_site_here(e) && !observed_range(e, e->P, 3) &&
         (e->P & 0xffu) <= 0xfdu && e->at.k + 2 < SLOT_SIZE &&
         e->P == (uint16_t)(insn_byte(e, 1) | insn_byte(e, 2) << 8)) {
         out(e, "#if NESRECOMP_NATIVE_WAIT_LOOPS\n");
@@ -1520,7 +1539,7 @@ static void emit_instruction(Emit *e) {
         out(e, "    if (hw_frame_done) { cpu.pc = 0x%04X; return; }\n", e->P);
         out(e, "#endif\n");
     }
-    if (e->p && !cart_ram_view(e) && !e->live && e->opcode == 0xa5 &&
+    if (e->p && !cart_ram_view(e) && !e->live && e->opcode == 0xa5 && !observed_range(e, e->P, 5) &&
         (e->P & 0xffu) <= 0xfbu && e->at.k + 4 < SLOT_SIZE &&
         (insn_byte(e, 2) == 0x10 || insn_byte(e, 2) == 0xf0) && insn_byte(e, 3) == 0xfc) {
         out(e, "#if NESRECOMP_NATIVE_WAIT_LOOPS\n");
@@ -1530,7 +1549,7 @@ static void emit_instruction(Emit *e) {
             e->P, insn_byte(e, 1), insn_byte(e, 4));
         out(e, "#endif\n");
     }
-    if (e->p && !cart_ram_view(e) && !e->live && e->opcode == 0xa8 &&
+    if (e->p && !cart_ram_view(e) && !e->live && e->opcode == 0xa8 && !observed_range(e, e->P, 8) &&
         (e->P & 0xffu) <= 0xf7u && e->at.k + 7 < SLOT_SIZE &&
         insn_byte(e, 1) == 0xa5 && insn_byte(e, 3) == 0xd0 &&
         insn_byte(e, 4) == 3 && insn_byte(e, 5) == 0x4c &&
@@ -1541,9 +1560,11 @@ static void emit_instruction(Emit *e) {
         out(e, "#endif\n");
     }
     if (path_counted(e) && e->profile_pc) out(e, "    hr_fetch_pc(0x%04X);\n", e->P);
+    const char *fetch = cart_ram_view(e) ? "cpu_fetch_code_ram" : path_counted(e) ? "cpu_fetch_rom_path" : "cpu_fetch_rom";
+    if (observed_range(e, e->P, 1))
+        fetch = path_counted(e) ? "cpu_fetch_rom_observed_path" : "cpu_fetch_rom_observed";
     out(e, "    if (%s(0x%04X, 0x%02X)) { %scpu.pc = 0x%04X; cpu_interrupt(false); return; }\n",
-        cart_ram_view(e) ? "cpu_fetch_code_ram" : path_counted(e) ? "cpu_fetch_rom_path" : "cpu_fetch_rom",
-        e->P, e->opcode, path_finish(e), e->P);
+        fetch, e->P, e->opcode, path_finish(e), e->P);
     out(e, "    {\n");
     if (e->live) ln(e, "const uint16_t pc = 0x%04X; uint8_t b1 = 0, b2 = 0; (void)pc; (void)b1; (void)b2;   /* operands vary */", e->P);
     emit_body(e);
@@ -1750,6 +1771,34 @@ static uint32_t emit_cross_table(FILE *f, const Program *p) {
     return count;
 }
 
+/* Physical PRG byte dependencies, including operands, across ALL compiled
+ * mappings: every byte some compiled instruction was decoded from. Computed
+ * once per program; the umbrella's guards and the code map share it. */
+static uint8_t *s_prg_code_bits;
+static const Program *s_prg_code_bits_for;
+static const uint8_t *prg_code_bits(const Program *p) {
+    if (s_prg_code_bits_for == p && s_prg_code_bits) return s_prg_code_bits;
+    free(s_prg_code_bits);
+    size_t size = ((size_t)p->prg_len + 7u) / 8u;
+    s_prg_code_bits = (uint8_t *)calloc(size ? size : 1u, 1);
+    if (!s_prg_code_bits) { fprintf(stderr, "[cyc] out of memory emitting PRG dependencies\n"); exit(1); }
+    for (uint32_t bank = 0; bank < p->banks; bank++)
+        for (uint32_t slot = 0; slot < SLOT_COUNT; slot++)
+            for (uint32_t k = 0; k < SLOT_SIZE; k++) {
+                if (!p->is_insn[POS_PACK(bank, slot, k)]) continue;
+                unsigned length = op_length(prg_byte(p, bank, k));
+                for (unsigned j = 0; j < length; j++) {
+                    uint32_t offset = prg_insn_offset(p, bank, slot, k, j);
+                    if (offset < p->prg_len) s_prg_code_bits[offset >> 3] |= (uint8_t)(1u << (offset & 7));
+                }
+            }
+    s_prg_code_bits_for = p;
+    return s_prg_code_bits;
+}
+static bool prg_code_byte(const Program *p, uint32_t offset) {
+    return offset < p->prg_len && ((prg_code_bits(p)[offset >> 3] >> (offset & 7)) & 1);
+}
+
 static void emit_umbrella(const Program *p, const char *path, const char *prefix, const CycFdsProgram *fds,
                           const RamProgram *ram, uint8_t console, const char *display_name) {
     FILE *f = open_out(path);
@@ -1800,61 +1849,69 @@ static void emit_umbrella(const Program *p, const char *path, const char *prefix
     /* Physical byte dependencies, including operands, across ALL compiled
      * mappings. Trusted data overlays may never change one of these bytes. */
     size_t dependency_size = ((size_t)p->prg_len + 7u) / 8u;
-    uint8_t *dependency = (uint8_t *)calloc(dependency_size, 1);
-    if (!dependency) { fprintf(stderr, "[cyc] out of memory emitting PRG dependencies\n"); exit(1); }
-    for (uint32_t bank = 0; bank < p->banks; bank++)
-        for (uint32_t slot = 0; slot < SLOT_COUNT; slot++)
-            for (uint32_t k = 0; k < SLOT_SIZE; k++) {
-                if (!p->is_insn[POS_PACK(bank, slot, k)]) continue;
-                unsigned length = op_length(prg_byte(p, bank, k));
-                for (unsigned j = 0; j < length; j++) {
-                    uint32_t offset = prg_insn_offset(p, bank, slot, k, j);
-                    if (offset < p->prg_len) dependency[offset >> 3] |= (uint8_t)(1u << (offset & 7));
-                }
-            }
+    const uint8_t *dependency = prg_code_bits(p);
     fprintf(f, "static const uint8_t PRG_CODE_BYTES[%zu] = {", dependency_size);
     for (size_t i = 0; i < dependency_size; i++) {
         if (!(i % 32)) fputc('\n', f);
         fprintf(f, "0x%02X,", dependency[i]);
     }
-    free(dependency);
     fprintf(f, "\n};\nbool cyc_native_prg_code_byte(uint32_t offset) {\n"
                "    return offset < %uu && ((PRG_CODE_BYTES[offset >> 3] >> (offset & 7)) & 1);\n}\n\n", p->prg_len);
 
-    /* Optional exact-byte admission for atomic mod payloads. The physical
-     * dependency union is conservative across all slot views. Each chunk's
-     * two-byte tail includes operands crossing its1KiB boundary. */
+    /* Exact-byte admission for atomic mod payloads. The physical dependency
+     * union is conservative across all slot views. Each 1KiB window also
+     * covers the two-byte tail of operands crossing its boundary. The program
+     * never carries the PRG image: the runtime compares the current image
+     * byte-for-byte with the image as loaded (hw_prg_guard_reference), and a
+     * window is admitted only while that reference's code bytes hash to the
+     * FNV-1a-64 of the compiled code bytes recorded here. */
+    uint32_t windows = (p->prg_len + (1u << CHUNK_SHIFT) - 1) >> CHUNK_SHIFT;
     fprintf(f, "#if NESRECOMP_NATIVE_PRG_GUARDS\n"
-               "static const uint8_t PRG_EXPECTED[%u] = {", p->prg_len);
-    for (uint32_t i = 0; i < p->prg_len; ++i) {
-        if (!(i % 32)) fputc('\n', f);
-        fprintf(f, "0x%02X,", p->rom->prg_data[i]);
+               "#define PRG_GUARD_LEN %uu\n"
+               "static const uint64_t PRG_GUARD_HASH[%u] = {", p->prg_len, windows ? windows : 1u);
+    for (uint32_t w = 0; w < windows; ++w) {
+        uint32_t begin = w << CHUNK_SHIFT, end = begin + (1u << CHUNK_SHIFT) + 2;
+        uint32_t bank_end = (begin / SLOT_SIZE + 1) * SLOT_SIZE;
+        if (end > bank_end) end = bank_end;
+        if (end > p->prg_len) end = p->prg_len;
+        uint64_t h = UINT64_C(14695981039346656037);
+        for (uint32_t i = begin; i < end; ++i)
+            if (prg_code_byte(p, i)) h = (h ^ p->rom->prg_data[i]) * UINT64_C(1099511628211);
+        fprintf(f, "%s0x%016llXull,", (w % 4) ? " " : "\n    ", (unsigned long long)h);
     }
+    if (!windows) fprintf(f, " 0");
     fprintf(f, "\n};\n"
                "static uint64_t prg_guard_epoch[%u];\n"
                "static uint8_t prg_guard_valid[%u];\n"
                "bool cyc_native_prg_guard_available(void) {\n"
-               "    size_t size; return hw_prg_guard_image(&size) && size == sizeof(PRG_EXPECTED);\n"
+               "    size_t size, reference;\n"
+               "    return hw_prg_guard_image(&size) && size == PRG_GUARD_LEN &&\n"
+               "           hw_prg_guard_reference(&reference) && reference == PRG_GUARD_LEN;\n"
                "}\n"
                "static bool guarded_chunk_matches(unsigned bank, unsigned k) {\n"
-               "    size_t size; const uint8_t *image = hw_prg_guard_image(&size);\n"
-               "    if (!image || size != sizeof(PRG_EXPECTED)) return false;\n"
+               "    size_t size, reference_size; const uint8_t *image = hw_prg_guard_image(&size);\n"
+               "    const uint8_t *reference = hw_prg_guard_reference(&reference_size);\n"
+               "    if (!image || !reference || size != PRG_GUARD_LEN || reference_size != PRG_GUARD_LEN) return false;\n"
                "    unsigned begin = bank * %uu + (k & ~%uu);\n"
-               "    if (begin >= sizeof(PRG_EXPECTED)) return false;\n"
+               "    if (begin >= PRG_GUARD_LEN) return false;\n"
                "    unsigned index = begin >> %u;\n"
                "    if (prg_guard_epoch[index] == hw_prg_guard_epoch) return prg_guard_valid[index] != 0;\n"
                "    unsigned end = begin + %uu;\n"
                "    unsigned bank_end = (bank + 1) * %uu;\n"
                "    if (end > bank_end) end = bank_end;\n"
-               "    if (end > sizeof(PRG_EXPECTED)) end = sizeof(PRG_EXPECTED);\n"
+               "    if (end > PRG_GUARD_LEN) end = PRG_GUARD_LEN;\n"
+               "    uint64_t h = UINT64_C(14695981039346656037);\n"
                "    bool valid = true;\n"
-               "    for (unsigned i = begin; i < end; ++i)\n"
-               "        if (((PRG_CODE_BYTES[i >> 3] >> (i & 7)) & 1) && image[i] != PRG_EXPECTED[i]) { valid = false; break; }\n"
+               "    for (unsigned i = begin; i < end; ++i) {\n"
+               "        if (!((PRG_CODE_BYTES[i >> 3] >> (i & 7)) & 1)) continue;\n"
+               "        h = (h ^ reference[i]) * UINT64_C(1099511628211);\n"
+               "        if (image[i] != reference[i]) valid = false;\n"
+               "    }\n"
+               "    valid = valid && h == PRG_GUARD_HASH[index];\n"
                "    prg_guard_valid[index] = valid; prg_guard_epoch[index] = hw_prg_guard_epoch;\n"
                "    return valid;\n"
                "}\n#endif\n\n",
-               (p->prg_len + (1u << CHUNK_SHIFT) - 1) >> CHUNK_SHIFT,
-               (p->prg_len + (1u << CHUNK_SHIFT) - 1) >> CHUNK_SHIFT,
+               windows ? windows : 1u, windows ? windows : 1u,
                SLOT_SIZE, (1u << CHUNK_SHIFT) - 1, CHUNK_SHIFT,
                (1u << CHUNK_SHIFT) + 2, SLOT_SIZE);
 
@@ -1888,11 +1945,23 @@ static void emit_umbrella(const Program *p, const char *path, const char *prefix
     uint32_t prg_hash = 2166136261u;
     fprintf(f, "const uint32_t cyc_native_cart_hash = 0x%08Xu;\n", nes_cart_identity(&p->rom->cart));
     fprintf(f, "const uint32_t cyc_native_fds_bios_crc32 = 0x%08Xu;\n", fds ? fds->bios_crc32 : 0u);
-    fputs("const char *cyc_native_fds_bios_path = ", f);
+    /* ROM bytes compiled as full bus cycles for a board's address observation
+     * (cpu6502.h cpu_fetch_rom_observed): the host checks the FDS anchor here. */
+    fputs("const uint16_t cyc_native_observed_reads[] = {", f);
+    for (unsigned i = 0; i < p->observed_count; i++) fprintf(f, "%s 0x%04X", i ? "," : "", p->observed[i]);
+    fprintf(f, "%s };\nconst unsigned cyc_native_observed_read_count = %uu;\n", p->observed_count ? "" : " 0",
+            p->observed_count);
+    /* The build machine's input paths are headless/development defaults; a
+     * release build (NESRECOMP_BUILD_INPUT_PATHS=0, cyc.cmake) carries none. */
+    fputs("#ifndef NESRECOMP_BUILD_INPUT_PATHS\n#define NESRECOMP_BUILD_INPUT_PATHS 1\n#endif\n"
+          "#if NESRECOMP_BUILD_INPUT_PATHS\n"
+          "const char *cyc_native_fds_bios_path = ", f);
     emit_c_string(f, fds ? fds->bios_path : NULL);
     fputs(";\nconst char *cyc_native_fds_image_path = ", f);
     emit_c_string(f, fds ? fds->image_path : NULL);
-    fputs(";\nconst char *cyc_native_fds_hle = ", f);
+    fputs(";\n#else\nconst char *cyc_native_fds_bios_path = NULL;\n"
+          "const char *cyc_native_fds_image_path = NULL;\n#endif\n"
+          "const char *cyc_native_fds_hle = ", f);
     emit_c_string(f, fds ? fds->hle : NULL);
     fputs(";\nconst char *cyc_native_display_name = ", f);
     emit_c_string(f, display_name && *display_name ? display_name : NULL);
@@ -1992,7 +2061,7 @@ static bool check_table(void) {
 
 bool cyc_codegen_emit_interpreter(const char *path) {
     if (!check_table()) return false;
-    FILE *f = fopen(path, "w");
+    FILE *f = fopen(path, "wb"); /* Stable LF output on every host. */
     if (!f) {
         fprintf(stderr, "[cyc] cannot write %s\n", path);
         return false;
@@ -2225,53 +2294,11 @@ static void ram_add_variant(RamProgram *r, uint16_t a, const uint8_t *b, uint8_t
 /* The PRG files of every side of an FDS image, at their load addresses: a
  * file's part in CPU RAM and its part in PRG RAM are separate images (the
  * BIOS writes the rest to registers or to the ROM, which keep nothing). */
-static int ram_add_fds_images(RamProgram *r, const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) { fprintf(stderr, "[cyc] cannot read the disk image %s\n", path); return -1; }
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    uint8_t *data = (uint8_t *)malloc((size_t)size);
-    bool ok = data && fread(data, 1, (size_t)size, f) == (size_t)size;
-    fclose(f);
-    const char *ext = strrchr(path, '.');
-    bool qd = ext && (!strcmp(ext, ".qd") || !strcmp(ext, ".QD"));
-    NesFdsImage img;
-    if (!ok || !nes_fds_image(data, (size_t)size, qd ? NES_FDS_QD : NES_FDS_NONE, &img)) {
-        fprintf(stderr, "[cyc] %s is not an FDS image\n", path);
-        free(data);
-        return -1;
-    }
-    int files = 0;
-    for (unsigned side = 0; side < img.sides; ++side) {
-        NesFdsSide s;
-        NesFdsWalk w;
-        if (!nes_fds_side_begin(&img, side, &s, &w)) continue;
-        NesFdsFile file;
-        while (nes_fds_next_file(&w, &file)) {
-            if (file.type != 0 || !file.data || !file.size) continue;
-            uint32_t lo = file.load_addr, hi = lo + file.size;
-            char name[9];
-            for (int k = 0; k < 8; ++k) {
-                unsigned char c = (unsigned char)file.name[k];
-                name[k] = c >= 0x20 && c < 0x7F && c != '"' && c != '\\' ? (char)c : '.';
-            }
-            name[8] = 0;
-            if (lo < 0x800) {
-                uint32_t end = hi < 0x800 ? hi : 0x800;
-                ram_add_image(r, (uint16_t)lo, file.data, end - lo, false, "side %u file %u (%s%s) $%04X",
-                              side, file.index, name, file.hidden ? ", hidden" : "", (unsigned)lo);
-            }
-            uint32_t plo = lo > 0x6000 ? lo : 0x6000, phi = hi < 0xE000 ? hi : 0xE000;
-            if (r->fds && plo < phi)
-                ram_add_image(r, (uint16_t)plo, file.data + (plo - lo), phi - plo, false, "side %u file %u (%s%s) $%04X",
-                              side, file.index, name, file.hidden ? ", hidden" : "", (unsigned)plo);
-            files++;
-        }
-    }
-    free(data);
-    return files;
-}
+#ifdef NESRECOMP_HAS_FDS
+#include <fds_ram_images.inc>
+#else
+static int ram_add_fds_images(RamProgram *r, const char *path) { return -1; }
+#endif
 
 /* ---- the capture file (runner/cyc/cyc_ramview.c writes it) ---- */
 
@@ -2810,6 +2837,35 @@ static int ram_emit(const Program *p, const RamProgram *r, const char *prefix) {
     return files;
 }
 
+/* The code map, for release tools (tools/check_embedded_data.py): every byte
+ * run the program compiled as instructions (opcode and operands), PRG by
+ * physical offset and RAM views by CPU address. A binary may carry these
+ * bytes as compiled code; any other image byte found verbatim in it is data.
+ * It holds game bytes, so it stays in the build tree like the C files. */
+static void emit_code_map(const Program *p, const RamProgram *r, const char *prefix) {
+    char path[512];
+    snprintf(path, sizeof(path), "generated/%s_cyc_code.txt", prefix);
+    FILE *f = open_out(path);
+    fprintf(f, "# NESRecomp code map 1: runs compiled as instructions. prg <offset> <hex>; ram <address> <hex>\n");
+    for (uint32_t i = 0; i < p->prg_len;) {
+        if (!prg_code_byte(p, i)) { ++i; continue; }
+        uint32_t start = i;
+        fprintf(f, "prg %06X ", start);
+        for (; i < p->prg_len && prg_code_byte(p, i); ++i) fprintf(f, "%02X", p->rom->prg_data[i]);
+        fputc('\n', f);
+    }
+    for (int i = 0; r && i < r->nview; ++i) {
+        const RamView *v = &r->view[i];
+        uint32_t at = 0;
+        for (uint32_t run = 0; run < v->run_count; ++run) {
+            fprintf(f, "ram %04X ", v->runs[2 * run]);
+            for (uint32_t k = 0; k < v->runs[2 * run + 1]; ++k) fprintf(f, "%02X", v->bytes[at++]);
+            fputc('\n', f);
+        }
+    }
+    fclose(f);
+}
+
 static void ram_emit_table(FILE *f, const RamProgram *r) {
     int n = r ? r->nview : 0;
     for (int i = 0; i < n; ++i) fprintf(f, "extern const CycRamView cyc_rv%d;\n", i);
@@ -2916,6 +2972,18 @@ bool cyc_codegen_emit(const NESRom *rom, const GameConfig *cfg, const char *outp
     if (fds && fds->bios_crc32 == 0x5E607DCFu)
         for (size_t i = 0; i < sizeof(FDS_BIOS_INLINE_JSR) / sizeof(FDS_BIOS_INLINE_JSR[0]); i++)
             p->inline_jsr[FDS_BIOS_INLINE_JSR[i].target] = FDS_BIOS_INLINE_JSR[i].bytes;
+    if (fds) {
+        /* The disk-ID anchor the host will find (cyc_host.c hle_anchor): the
+         * built-in one of a known BIOS, else its identity's hle_id_check; a
+         * JSR in the BIOS ROM either way. */
+        NesFdsHleAnchor a = nes_fds_hle_builtin_anchor(fds->bios_crc32);
+        uint16_t anchor = a.id_check ? a.id_check : fds->hle_id_check;
+        if (anchor >= 0xE000 && anchor < 0xFFFF && rom->prg_banks &&
+            rom->prg_data[(anchor - 0xE000) & 0x1FFF] == 0x20) {
+            p->observed[p->observed_count++] = anchor;
+            p->observed[p->observed_count++] = (uint16_t)(anchor + 1);
+        }
+    }
     p->is_insn = (uint8_t *)calloc(1, pos_space(p));
     p->seen = (uint8_t *)calloc(1, pos_space(p));
     if (!p->is_insn || !p->seen) {
@@ -3029,6 +3097,7 @@ bool cyc_codegen_emit(const NESRom *rom, const GameConfig *cfg, const char *outp
         files++;
     }
     int ram_files = ram_emit(p, ram, output_prefix);
+    emit_code_map(p, ram, output_prefix);
     snprintf(path, sizeof(path), "generated/%s_cyc.c", output_prefix);
     emit_umbrella(p, path, output_prefix, fds, ram, cfg->console, cfg->display_name);
 
@@ -3041,6 +3110,9 @@ bool cyc_codegen_emit(const NESRom *rom, const GameConfig *cfg, const char *outp
     if (ram_files) printf(" + %d RAM view file%s", ram_files, ram_files == 1 ? "" : "s");
     printf("\n");
     ram_free(ram);
+    free(s_prg_code_bits);
+    s_prg_code_bits = NULL;
+    s_prg_code_bits_for = NULL;
     free(p->is_insn);
     free(p->seen);
     free(p);

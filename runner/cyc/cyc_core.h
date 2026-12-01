@@ -94,11 +94,17 @@ bool     cyc_fds_writing(void);
  * live toggle changes it. id_check / id_pointer are the BIOS's disk-ID check
  * anchor (0: none known, which also turns the always-on disk-ID request
  * observation off). With auto_swap and fast_load off the machine runs exactly
- * as it does without the tier. */
+ * as it does without the tier. id_check_observed: the program compiled the
+ * anchor's opcode fetch and first operand read as bus-observed accesses
+ * (cyc_native_observed_reads, cpu6502.h cpu_fetch_rom_observed), so native
+ * device intervals can run around them; with an anchor and without it, the
+ * RAM Adapter declines intervals (hw_cart_native_decline) and every cycle
+ * stays on the full clock, where the observation sees each fetch. */
 typedef struct {
     bool     auto_swap, fast_load;
     uint16_t id_check;
     uint8_t  id_pointer;
+    bool     id_check_observed;
 } CycFdsHle;
 void cyc_fds_hle_configure(const CycFdsHle *hle);
 /* The frame just run was part of a disk load (a load span: data moving, the
@@ -137,7 +143,9 @@ typedef enum { CYC_RAM_PATTERN, CYC_RAM_ZEROS, CYC_RAM_ONES } CycRamInit;
 extern CycRamInit cyc_ram_init;
 
 /* Hardware power-on state. ppu_alignment selects the CPU/PPU master clock
- * phase (0-3). The host also powers on the CPU (cyc_run_power_on). */
+ * phase (0-3). The host also powers on the CPU (cyc_run_power_on), then
+ * enables its audio output rate. Pending PCM and output history are cleared;
+ * the requested console and synthesis choices are retained. */
 void cyc_power_on(uint8_t ppu_alignment);
 /* FNV-1a 32 of the loaded PRG ROM (matches cyc_native_prg_hash). */
 uint32_t cyc_prg_hash(void);
@@ -185,6 +193,14 @@ bool cyc_set_extra_scanlines(unsigned lines);
  * (color | emphasis << 6), as far as the PPU has drawn it. */
 const uint32_t *cyc_frame_argb(void);
 const uint16_t *cyc_frame_index(void);
+/* Pictures nobody will see (rollback resimulation, fast-forward frames that
+ * will not be presented). Each source is one bit; while any is set at the
+ * start of a frame the native picture service (NESRECOMP_PPU_IMPL=NATIVE)
+ * computes only the CPU-visible PPU events of that frame and leaves the
+ * picture buffers as they were. A Zapper keeps every picture drawn (its
+ * light sensor reads pixels). The dot-machine PPUs ignore it. */
+enum { CYC_PICTURE_UNOBSERVED_HOST = 1u, CYC_PICTURE_UNOBSERVED_REPLAY = 2u };
+void cyc_picture_unobserved(unsigned source, bool unobserved);
 /* What the PPU used to draw each visible line of that picture, for a game's
  * own compositor (cyc_render.h). Recorded at dot 1 of the line: v is the VRAM
  * address then (the line's first two background tiles already fetched, so
@@ -211,6 +227,13 @@ bool   cyc_apu_operation_select(bool native);
 bool   cyc_native_wait_available(void);
 bool   cyc_native_wait_select(bool native);
 size_t cyc_audio_read(int16_t *out, size_t max);
+/* Frames whose PCM nobody hears (rollback resimulation, fast forward, menu,
+ * mute). Each source is one bit; output-stage work stops while any is set.
+ * Machine-visible APU state is unaffected. Callers must not set a source
+ * while a PCM consumer with its own state (cyc_session_audio_consumers)
+ * depends on the produced samples. */
+enum { CYC_AUDIO_UNOBSERVED_HOST = 1u, CYC_AUDIO_UNOBSERVED_REPLAY = 2u };
+void   cyc_audio_output_unobserved(unsigned source, bool unobserved);
 /* Synthesis before the console's analog output stage. LEGACY is the existing
  * per-sample box average and remains the default. BAND_LIMITED replaces that
  * average with band-limited step synthesis of the post-mixer waveform. The

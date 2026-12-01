@@ -9,6 +9,8 @@
 #include "cyc_ring.h"
 #include "hw_fds.h"
 #include "hw_internal.h"
+#include <stdio.h>
+#include <stdlib.h>
 
 bool      cyc_run_native = true;
 uint64_t  cyc_run_native_cycles;
@@ -21,6 +23,10 @@ uint64_t  cyc_run_interp_rom_cycles;
 uint64_t  cyc_run_interp_ram_cycles;
 uint64_t  cyc_run_interp_prg_ram_cycles;
 uint64_t  cyc_run_interp_other_cycles;
+uint64_t  cyc_run_overlay_interp_cycles;
+uint64_t  cyc_run_overlay_interp_instructions;
+uint64_t  cyc_run_interp_rom_instructions;
+uint64_t  cyc_run_interp_ram_instructions;
 
 /* An instruction start from $6000 up that no compiled view covers:
  * cartridge RAM (the FDS PRG RAM, MMC5 RAM windows) or ROM mapped below
@@ -78,7 +84,11 @@ void cyc_run_frame(void) {
 }
 
 /* One dispatch at an instruction boundary: recompiled ROM code, a compiled
- * RAM view, or the interpreter. */
+ * RAM view, or the interpreter. Every boundary has a path: a cartridge overlay
+ * whose bytes no validated native view covers runs on the interpreter over
+ * the modified image, which reads the bytes as they are now. That fallback is
+ * counted (cyc_run_overlay_interp_*) and announced once; it never stops the
+ * game, because writing the loaded image is a valid mod operation. */
 static void dispatch(void) {
     int view;
     {
@@ -115,6 +125,12 @@ static void dispatch(void) {
             cyc_ramview_stats.native_cycles += took;
         } else {
             uint16_t pc = cpu.pc;
+            bool overlay = cyc_run_native && hw_prg_modified && hw_prg_is_rom(pc);
+            if (overlay && !cyc_run_overlay_interp_instructions)
+                fprintf(stderr, "[native coverage] cartridge overlay has no validated native view: "
+                        "pc=$%04X prg_bank=%u interpreter_rom_cycles=%llu; running the interpreter "
+                        "over the modified image (counted)\n",
+                        pc, hw_prg_bank4(pc), (unsigned long long)cyc_run_interp_rom_cycles);
             uint64_t before = cyc_cycle_count();
             bool ram = pc < 0x2000 || is_prg_ram(pc);
             if (cyc_run_miss && hw_prg_is_rom(pc)) {
@@ -131,10 +147,16 @@ static void dispatch(void) {
             if (ram) cyc_ramview_interp(pc);
             cpu_interp_step();
             uint64_t took = cyc_cycle_count() - before;
+            if (hw_prg_is_rom(pc)) ++cyc_run_interp_rom_instructions;
+            else if (ram) ++cyc_run_interp_ram_instructions;
             if (pc < 0x2000) cyc_run_interp_ram_cycles += took;
             else if (hw_prg_is_rom(pc)) cyc_run_interp_rom_cycles += took;
             else if (is_prg_ram(pc)) cyc_run_interp_prg_ram_cycles += took;
             else cyc_run_interp_other_cycles += took;
+            if (overlay) {
+                cyc_run_overlay_interp_cycles += took;
+                ++cyc_run_overlay_interp_instructions;
+            }
         }
     }
 }

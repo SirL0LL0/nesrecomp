@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(NESRecompExternalRomGateSelftest C CXX)
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/NesSharedRuntime.cmake")
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
@@ -37,4 +38,8 @@ if(RECOMP_UI_ROOT)
     target_include_directories(hd_pack_selftest PRIVATE ../../runner/include "${RECOMP_UI_ROOT}/src")
     target_compile_definitions(hd_pack_selftest PRIVATE RECOMP_LAUNCHER)
     add_test(NAME hd_pack_selftest COMMAND hd_pack_selftest)
+    add_executable(mesen_import_selftest mesen_import_selftest.cpp
+        ../../runner/src/mod_runtime.cpp ../../runner/src/crc32.c)
+    target_include_directories(mesen_import_selftest PRIVATE ../../runner/include "${RECOMP_UI_ROOT}/src")
+    target_compile_definitions(mesen_import_selftest PRIVATE RECOMP_LAUNCHER)
 endif()

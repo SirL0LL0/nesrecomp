@@ -33,7 +33,7 @@
 #define NESRECOMP_NATIVE_INTERVALS 1
 #endif
 #ifndef NESRECOMP_NATIVE_PRG_GUARDS
-#define NESRECOMP_NATIVE_PRG_GUARDS 0
+#define NESRECOMP_NATIVE_PRG_GUARDS 1
 #endif
 #ifndef NESRECOMP_ISOLATED_NATIVE
 #define NESRECOMP_ISOLATED_NATIVE 0
@@ -67,6 +67,8 @@ uint8_t hw_read_rom(uint16_t addr, uint8_t value);
  * no ROM substitution or cartridge ROM-read observer. */
 uint8_t hw_read_code_ram(uint16_t addr, uint8_t value);
 void    hw_write(uint16_t addr, uint8_t value);
+/* RAM operand view: publish the RAM write's bus effects without a RAM store. */
+void    hw_write_ram_view(uint16_t addr, uint8_t value);
 void    hw_cycle_finish(bool instruction_done);
 
 /* CPU cycles DMAs took inside the most recent bus-cycle start. */
@@ -80,6 +82,11 @@ extern int hw_dma_stalls;
  * This cursor is never serialized; dispatch closes it before host callbacks. */
 typedef struct {
     uint8_t *ram;
+    /* Plain board RAM the cursor may also access: the FDS PRG RAM, $6000 +
+     * [0, wram_span), with its code watch (0 on every other board). */
+    uint8_t *wram;
+    const uint8_t *wram_watch;
+    uint16_t wram_span;
     unsigned credit;
     /* Every admitted span is <=UINT16_MAX cycles (including isolation),
      * and fetches cannot outnumber cycles. Keep both quantities in the
@@ -98,6 +105,8 @@ typedef struct {
 extern HwNativeInterval hw_native_interval;
 extern uint8_t hw_code_watch[];
 extern uint64_t hw_native_interval_cycles, hw_native_interval_spans;
+/* Sprite-DMA cycles run as native transfer operations (hw_machine.c). */
+extern uint64_t hw_native_oam_cycles, hw_native_oam_spans;
 #if NESRECOMP_ISOLATED_NATIVE
 extern uint64_t hw_native_isolated_cycles, hw_native_isolated_spans;
 #endif
@@ -113,9 +122,15 @@ extern uint64_t hw_prg_guard_epoch;
 void hw_prg_guard_write(bool untracked);
 void hw_prg_guard_load(void);
 const uint8_t *hw_prg_guard_image(size_t *size);
+/* The image as loaded, before any mod wrote it: the guard's byte-exact
+ * reference. Generated code checks it against per-window hashes of the
+ * compiled image, so the program never carries the image itself. */
+const uint8_t *hw_prg_guard_reference(size_t *size);
 #endif
 void hw_native_end(void);
 void hw_native_flush(void);
+/* NULL when this session can run native intervals, else why not (report only). */
+const char *hw_native_interval_block_reason(void);
 bool hw_native_prepare(void);
 /* Reference selection for masked-IRQ intervals; flushes pending work first. */
 void hw_native_set_masked_irq(bool enabled);
@@ -206,6 +221,17 @@ bool hw_prg_is_rom(uint16_t addr);
  * Qualified guards can still admit exact original instruction bytes. */
 extern bool hw_prg_modified;
 extern bool hw_prg_data_modified;
+/* True while a ROM byte the recompiler folded to a constant may differ from
+ * what the CPU reads at that address: a data overlay changed PRG bytes that
+ * no compiled instruction holds as its own (hw_prg_data_modified), or a cheat
+ * substitutes ROM reads (cyc_mod.h). Native-interval ROM reads then take the
+ * live value, exactly as the full clock's hw_read_rom does; the interval
+ * itself stays on. hw_rom_reads_refresh() recomputes it after either input
+ * changes. */
+extern bool hw_rom_reads_live;
+void    hw_rom_reads_refresh(void);
+/* The byte a CPU read of folded ROM address addr returns now. */
+uint8_t hw_native_rom_value(uint16_t addr, uint8_t folded);
 
 #ifdef __cplusplus
 }

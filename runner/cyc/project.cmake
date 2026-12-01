@@ -1,9 +1,14 @@
 # Opt-in cycle backend for existing game projects. See PROJECTS.md.
 include_guard(GLOBAL)
+# Generated code is never committed; refuse a source tree that tracks it.
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/NesGeneratedCodePolicy.cmake")
+nesrecomp_reject_tracked_generated_code("${CMAKE_CURRENT_SOURCE_DIR}")
 option(NESRECOMP_STARTUP_DIAGNOSTICS "Record startup logs and Windows crash dumps before opening the launcher" OFF)
 set(NESRECOMP_GAME_VERSION "development" CACHE STRING "Game release version in diagnostic logs")
 set(NESRECOMP_BUILD_REVISION "unknown" CACHE STRING "Source revision in diagnostic logs")
 include("${CMAKE_CURRENT_LIST_DIR}/../recomp_net.cmake")
+# Quick builds by default; release is a named choice (cmake/NesBuildProfile.cmake).
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/NesBuildProfile.cmake")
 
 # recomp-ui (launcher + in-game menu, runner/cyc/cyc_ui.h) for windowed
 # targets. NESRECOMP_RECOMP_UI names a checkout; empty uses the calling
@@ -50,16 +55,37 @@ if(NOT NESRECOMP_HEADLESS AND NOT NESRECOMP_RECOMP_UI STREQUAL "OFF")
         message(STATUS "cycle backend: recomp-ui launcher and menu from ${_nes_rui}")
     endif()
 endif()
+# Every windowed game has the mod runtime, which is C++ (nesrecomp_add_cycle_game).
+if(NOT NESRECOMP_HEADLESS AND NOT CMAKE_CXX_COMPILER_LOADED)
+    enable_language(CXX)
+endif()
+
+# No build-machine path in the program (cmake/NesBuildPaths.cmake): every
+# directory the game compiles from has a fixed name in __FILE__ and debug info.
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/NesBuildPaths.cmake")
+get_filename_component(_nes_engine_root "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
+nesrecomp_map_build_paths(
+    "${CMAKE_SOURCE_DIR}" "."
+    "${CMAKE_BINARY_DIR}" "build"
+    "${_nes_engine_root}" "nesrecomp"
+    "${NESRECOMP_CYC_RECOMP_UI_ROOT}" "recomp-ui"
+    "${NESRECOMP_RECOMP_NET_ROOT}" "recomp-net"
+    "${NESRECOMP_RBENGINE_ROOT}" "retcomm-rbengine"
+    "${NESRECOMP_SHARED_CORE_ROOT}" "shared-cores")
 
 function(nesrecomp_add_cycle_game target)
-    cmake_parse_arguments(CYC "HEADLESS;NO_RECOMP_UI;MODS;HD_PACKS" "ROM;GAME_CONFIG;SEED_FILE;CAPTURE_FILE;RECOMPILER;BIOS;BOXART;GAME_ID;PLAYERS;ZAPPER_PORT;REGION;PASSWORD_SAVE;PASSWORD_SAVE_LABEL"
+    cmake_parse_arguments(CYC "HEADLESS;NO_RECOMP_UI;MODS;HD_PACKS;TWITCH_CHAT" "ROM;GAME_CONFIG;SEED_FILE;CAPTURE_FILE;RECOMPILER;BIOS;BOXART;GAME_ID;PLAYERS;ZAPPER_PORT;REGION;PASSWORD_SAVE;PASSWORD_SAVE_LABEL"
         "HOST_EXTRAS" ${ARGN})
     if(CYC_UNPARSED_ARGUMENTS OR NOT CYC_ROM)
         message(FATAL_ERROR "nesrecomp_add_cycle_game requires ROM; unknown arguments: ${CYC_UNPARSED_ARGUMENTS}")
     endif()
+    nesrecomp_reject_tracked_generated_code("${CMAKE_CURRENT_SOURCE_DIR}")
     set(cyc_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}")
     get_filename_component(root "${cyc_dir}/../.." ABSOLUTE)
     find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+    if(NOT CYC_RECOMPILER AND NESRECOMP_DISK_RECOMPILER)
+        set(CYC_RECOMPILER "${NESRECOMP_DISK_RECOMPILER}")
+    endif()
     if(NOT CYC_RECOMPILER)
         if(CMAKE_CROSSCOMPILING)
             message(FATAL_ERROR "Cross builds require RECOMPILER pointing to a runnable host NESRecomp")
@@ -131,8 +157,11 @@ function(nesrecomp_add_cycle_game target)
         ${CYC_PROJECT_DEPENDS} "${root}/tools/cyc/prepare_project.py")
     include("${cyc_dir}/cyc.cmake")
     add_executable(${target} ${NESRECOMP_CYC_SOURCES} ${CYC_PROJECT_SOURCES})
-    # An unsupported immutable board pays no failed fast-path checks on each
-    # generated CPU access. Standalone multi-board hosts qualify at runtime.
+    if(NESRECOMP_DISK_SOURCES)
+        target_compile_definitions(${target} PRIVATE NESRECOMP_HAS_FDS=1)
+    endif()
+    # Every board builds the interval executor in; each board states its
+    # deadlines or declines at runtime (hw_cart_native_deadline/_decline).
     target_compile_definitions(${target} PRIVATE NESRECOMP_NATIVE_INTERVALS=${CYC_PROJECT_NATIVE_INTERVALS})
     if(NOT CYC_HOST_EXTRAS)
         target_compile_definitions(${target} PRIVATE CYC_HOST_EXTRAS_STRONG=1)
@@ -204,22 +233,86 @@ function(nesrecomp_add_cycle_game target)
             message(FATAL_ERROR "REGION must be NTSC or PAL")
         endif()
     endif()
+    # Accessories are decided at build time: the game's own code first, then the
+    # engine's cartridge database (tools/cyc/known_devices.tsv, from the pinned
+    # MesenNesDB.txt), and an explicit keyword overrides both.
+    #  - Zapper: reading the light-gun bits of $4017 (D3 light, D4 trigger) is
+    #    not proof of a Zapper (the Power Pad, Arkanoid's Vaus and the Family
+    #    Trainer read the same bits), so the code is not used; the database's
+    #    NES 2.0 input device 8 (Zapper on $4017) puts it on port 2.
+    #  - Players: 1 or 2 standard controllers cannot be told apart from the code
+    #    or the database, and the four-player adapters (devices 2 and 3) have no
+    #    emulation in the engine; PLAYERS decides, else the engine's 2.
+    set(_nes_accessories "")
+    set(_nes_db_device "${CYC_PROJECT_INPUT_DEVICE}")
     if(CYC_ZAPPER_PORT)
         if(NOT CYC_ZAPPER_PORT MATCHES "^[12]$")
             message(FATAL_ERROR "ZAPPER_PORT must be 1 or 2")
         endif()
-        target_compile_definitions(${target} PRIVATE CYC_GAME_ZAPPER_PORT=${CYC_ZAPPER_PORT})
-    endif()
-    if(CYC_MODS)
-        # The mod package runtime (runner/include/mod_runtime.h, docs/MOD_PACKAGES.md)
-        # for this game's trusted plugins: packages target GAME_ID and the image's
-        # identity (CRC32 of the cartridge payload after its iNES header, or of
-        # the disk's side data), and the launcher gets its Mods screen.
-        if(NOT CYC_GAME_ID)
-            message(FATAL_ERROR "nesrecomp_add_cycle_game(${target} MODS) needs GAME_ID, the id mod manifests target")
+        set(_nes_zapper "${CYC_ZAPPER_PORT}")
+        set(_nes_zapper_from "ZAPPER_PORT")
+    elseif(_nes_db_device STREQUAL "8")
+        set(_nes_zapper 2)
+        set(_nes_zapper_from "cartridge database (input device 8, Zapper on $4017)")
+    else()
+        set(_nes_zapper "")
+        set(_nes_zapper_from "none (cartridge database input device: ${_nes_db_device})")
+        if(NOT _nes_db_device)
+            set(_nes_zapper_from "none (standard controllers or not in the cartridge database)")
+        elseif(_nes_db_device MATCHES "^(7|9)$")
+            # A Vs. System Zapper or two Zappers: one Zapper port is all the host has.
+            message(WARNING "${target}: the cartridge database names input device ${_nes_db_device} "
+                            "(Vs. Zapper / two Zappers), which the engine cannot attach; pass ZAPPER_PORT to choose a port")
         endif()
+    endif()
+    if(_nes_zapper)
+        target_compile_definitions(${target} PRIVATE CYC_GAME_ZAPPER_PORT=${_nes_zapper})
+    endif()
+    set(_nes_players "${CYC_PLAYERS}")
+    if(CYC_PLAYERS)
+        set(_nes_players_from "PLAYERS")
+    else()
+        set(_nes_players 2)
+        set(_nes_players_from "engine default (not detectable; PLAYERS overrides)")
+    endif()
+    set_property(TARGET ${target} PROPERTY NESRECOMP_ZAPPER_PORT "${_nes_zapper}")
+    string(CONCAT _nes_accessories
+        "# Accessories decided at configure time (runner/cyc/project.cmake)\n"
+        "zapper_port=${_nes_zapper}\nzapper_source=${_nes_zapper_from}\n"
+        "players=${_nes_players}\nplayers_source=${_nes_players_from}\n"
+        "database_input_device=${_nes_db_device}\n")
+    file(WRITE "${project_dir}/accessories.txt" "${_nes_accessories}")
+    if(_nes_zapper)
+        message(STATUS "${target}: Zapper on port ${_nes_zapper} from ${_nes_zapper_from}")
+    else()
+        message(STATUS "${target}: no Zapper: ${_nes_zapper_from}")
+    endif()
+    # The mod package runtime (runner/include/mod_runtime.h, docs/MOD_PACKAGES.md)
+    # is in every windowed game: the launcher's Mods screen, the runtime menu's
+    # rows, the engine's own packages (Replay capture) and whatever the player
+    # installs. Packages target the game id and the image's identity (CRC32 of
+    # the cartridge payload after its iNES header, or of the disk's side data).
+    # MODS is still accepted; it is what gives a headless (test) target mods.
+    set(_nes_mods FALSE)
+    if(CYC_MODS OR (NOT CYC_HEADLESS AND NOT NESRECOMP_HEADLESS))
+        set(_nes_mods TRUE)
+    endif()
+    set(_nes_game_id_from "GAME_ID")
+    if(_nes_mods AND NOT CYC_GAME_ID)
+        # No GAME_ID: game.toml [game] output_prefix, else the target's name.
+        if(CYC_PROJECT_GAME_ID)
+            set(CYC_GAME_ID "${CYC_PROJECT_GAME_ID}")
+            set(_nes_game_id_from "game.toml output_prefix")
+        else()
+            string(TOLOWER "${target}" CYC_GAME_ID)
+            string(REGEX REPLACE "[^a-z0-9]+" "-" CYC_GAME_ID "${CYC_GAME_ID}")
+            string(REGEX REPLACE "^-|-$" "" CYC_GAME_ID "${CYC_GAME_ID}")
+            set(_nes_game_id_from "target name")
+        endif()
+    endif()
+    if(_nes_mods)
         if(NOT CMAKE_CXX_COMPILER_LOADED)
-            message(FATAL_ERROR "nesrecomp_add_cycle_game(${target} MODS): the mod runtime is C++; declare CXX in project()")
+            message(FATAL_ERROR "nesrecomp_add_cycle_game(${target}): the mod runtime is C++; declare CXX in project()")
         endif()
         target_sources(${target} PRIVATE "${root}/runner/src/mod_runtime.cpp" "${root}/runner/src/crc32.c")
         target_include_directories(${target} PRIVATE "${root}/runner/include")
@@ -231,8 +324,8 @@ function(nesrecomp_add_cycle_game target)
         nesrecomp_cyc_stage_replay_package(${target} "${CYC_GAME_ID}" "${CYC_PROJECT_MOD_CRC32}")
     endif()
     if(CYC_HD_PACKS)
-        if(NOT CYC_MODS)
-            message(FATAL_ERROR "HD_PACKS requires MODS GAME_ID")
+        if(NOT _nes_mods)
+            message(FATAL_ERROR "HD_PACKS needs the mod runtime (a windowed target, or MODS)")
         endif()
         include("${cyc_dir}/hdpack.cmake")
         nesrecomp_cyc_enable_hdpack(${target} MODS)
@@ -240,7 +333,7 @@ function(nesrecomp_add_cycle_game target)
     if(NOT CYC_HEADLESS)
         nesrecomp_cyc_enable_sdl(${target})
         get_target_property(_chat_sdl ${target} NESRECOMP_CYC_SDL)
-        if(CYC_MODS AND _chat_sdl)
+        if(CYC_TWITCH_CHAT AND _nes_mods AND _chat_sdl)
             nesrecomp_cyc_stage_chat_package(${target} "${CYC_GAME_ID}" "${CYC_PROJECT_MOD_CRC32}")
         endif()
         if(NESRECOMP_CYC_RECOMP_UI_ROOT AND NOT CYC_NO_RECOMP_UI)
@@ -267,9 +360,24 @@ function(nesrecomp_add_cycle_game target)
     elseif(CYC_HOST_EXTRAS)
         message(STATUS "${target}: headless; HOST_EXTRAS only matter to the window")
     endif()
+    # The build machine's image/BIOS paths (cyc.cmake NESRECOMP_BUILD_INPUT_PATHS):
+    # a headless program may default to them; a windowed one never carries them.
+    get_target_property(_nes_windowed ${target} NESRECOMP_CYC_SDL)
+    if(NESRECOMP_BUILD_INPUT_PATHS STREQUAL "AUTO")
+        if(_nes_windowed)
+            set(_nes_input_paths 0)
+        else()
+            set(_nes_input_paths 1)
+        endif()
+    elseif(NESRECOMP_BUILD_INPUT_PATHS)
+        set(_nes_input_paths 1)
+    else()
+        set(_nes_input_paths 0)
+    endif()
+    target_compile_definitions(${target} PRIVATE NESRECOMP_BUILD_INPUT_PATHS=${_nes_input_paths})
     set_property(TARGET ${target} PROPERTY NESRECOMP_ROM "${CYC_PROJECT_ROM}")
     message(STATUS "${target}: cycle backend, ROM SHA256 ${CYC_PROJECT_ROM_SHA256}")
-    if(CYC_MODS)
-        message(STATUS "${target}: mods for ${CYC_GAME_ID}, image identity ${CYC_PROJECT_MOD_CRC32}")
+    if(_nes_mods)
+        message(STATUS "${target}: mods for ${CYC_GAME_ID} (from ${_nes_game_id_from}), image identity ${CYC_PROJECT_MOD_CRC32}")
     endif()
 endfunction()
